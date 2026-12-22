@@ -1,0 +1,389 @@
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index acc3066..de8f47c 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1499,10 +1499,18 @@ void xbox_HeapFree(uint32_t xbox_va)
+ static uint32_t g_contig_next = XBOX_CONTIG_TOP;
+ static int g_contig_alloc_count = 0;
+ 
+-/* Same flat table as the heap's, for the same reason -- but allocations come
+- * back in DESCENDING address order here, so block i+1 is the neighbour BELOW
+- * block i and the coalescing tests are mirrored. */
+-#define XBOX_CONTIG_MAX_BLOCKS 4096
++/* Every byte between g_contig_next and the top is in exactly one entry,
++ * allocated or free, kept in ASCENDING address order, so a block's address
++ * neighbours are its index neighbours. A reused free block is split and only
++ * what was asked for is taken; a freed block merges with free neighbours, and
++ * free space at the bottom goes back to the bump pointer.
++ *
++ * The old table handed out a whole free block whatever its size and merged
++ * only some neighbours. Gun Valkyrie allocates and frees its stage textures
++ * and buffers on every load; after five stage loads the 63 MB window was
++ * fragmented to 48 KB free, the next stage's load failed, the title carried
++ * on with a null stage object (null vtable calls), then crashed (r79). */
++#define XBOX_CONTIG_MAX_BLOCKS 16384
+ static struct { uint32_t addr; uint32_t size; uint8_t free; }
+     g_contig_blocks[XBOX_CONTIG_MAX_BLOCKS];
+ static int g_contig_block_count = 0;
+@@ -1512,6 +1520,58 @@ int xbox_IsContigAddress(uint32_t xbox_va)
+     return xbox_va >= XBOX_CONTIG_BASE && xbox_va < XBOX_CONTIG_TOP;
+ }
+ 
++static void contig_remove(int i, int n)
++{
++    memmove(&g_contig_blocks[i], &g_contig_blocks[i + n],
++            (size_t)(g_contig_block_count - i - n) * sizeof(g_contig_blocks[0]));
++    g_contig_block_count -= n;
++}
++
++static uint32_t contig_take_free(uint32_t size, uint32_t alignment)
++{
++    /* Highest address first: keeps long-lived blocks packed toward the top
++     * and leaves the bottom free to fold back into the bump region. */
++    for (int i = g_contig_block_count - 1; i >= 0; i--) {
++        uint32_t addr = g_contig_blocks[i].addr, bsize = g_contig_blocks[i].size;
++        uint64_t end = (uint64_t)addr + bsize;
++        uint64_t result;
++        uint32_t prefix, suffix;
++        int extra, j;
++
++        if (!g_contig_blocks[i].free || bsize < size)
++            continue;
++        /* Take the top of the block, aligned down, like the bump path. */
++        result = (end - size) & ~(uint64_t)(alignment - 1);
++        if (result < addr)
++            continue;
++        prefix = (uint32_t)(result - addr);
++        suffix = (uint32_t)(end - result - size);
++        extra = (prefix != 0) + (suffix != 0);
++        if (g_contig_block_count + extra > XBOX_CONTIG_MAX_BLOCKS)
++            continue;
++        if (extra)
++            memmove(&g_contig_blocks[i + 1 + extra], &g_contig_blocks[i + 1],
++                    (size_t)(g_contig_block_count - i - 1) * sizeof(g_contig_blocks[0]));
++        j = i;
++        if (prefix) {
++            g_contig_blocks[j].addr = addr;
++            g_contig_blocks[j].size = prefix;
++            g_contig_blocks[j++].free = 1;
++        }
++        g_contig_blocks[j].addr = (uint32_t)result;
++        g_contig_blocks[j].size = size;
++        g_contig_blocks[j++].free = 0;
++        if (suffix) {
++            g_contig_blocks[j].addr = (uint32_t)result + size;
++            g_contig_blocks[j].size = suffix;
++            g_contig_blocks[j].free = 1;
++        }
++        g_contig_block_count += extra;
++        return (uint32_t)result;
++    }
++    return 0;
++}
++
+ uint32_t xbox_ContigAlloc(uint32_t size, uint32_t alignment)
+ {
+     uint32_t result;
+@@ -1519,7 +1579,12 @@ uint32_t xbox_ContigAlloc(uint32_t size, uint32_t alignment)
+     /* Contiguous memory is page memory; a caller asking for less is asking for
+      * something the hardware would not have given it either. */
+     if (alignment < 4096) alignment = 4096;
++    if (alignment & (alignment - 1)) return 0;
+     if (size < 16) size = 16;
++    /* Whole pages, as the console allocates them: xbox_AllocationSize()
++     * reports the page-rounded size, which must not reach the next block. */
++    if (size > UINT32_MAX - 4095u) return 0;
++    size = (size + 4095u) & ~4095u;
+ 
+     /* If the window never mapped, the title still needs memory from somewhere
+      * and the heap is the only other backed region. Warned about at init. */
+@@ -1527,15 +1592,8 @@ uint32_t xbox_ContigAlloc(uint32_t size, uint32_t alignment)
+         return xbox_HeapAlloc(size, alignment);
+     }
+ 
+-    for (int i = 0; i < g_contig_block_count; i++) {
+-        if (!g_contig_blocks[i].free || g_contig_blocks[i].size < size) {
+-            continue;
+-        }
+-        if (g_contig_blocks[i].addr & (alignment - 1)) {
+-            continue;   /* wrong alignment for this request */
+-        }
+-        g_contig_blocks[i].free = 0;
+-        result = g_contig_blocks[i].addr;
++    result = contig_take_free(size, alignment);
++    if (result) {
+         memset((void *)((uintptr_t)result + g_memory_offset), 0, size);
+         return result;
+     }
+@@ -1544,33 +1602,46 @@ uint32_t xbox_ContigAlloc(uint32_t size, uint32_t alignment)
+      * way `base + size` does -- the same trap xbox_HeapAlloc documents above.
+      * Test before subtracting, then re-test after aligning down, because the
+      * alignment can push the result below the floor on its own. */
+-    if (size > g_contig_next - XBOX_CONTIG_FLOOR) {
++    if (size > g_contig_next - XBOX_CONTIG_FLOOR ||
++        ((g_contig_next - size) & ~(alignment - 1)) < XBOX_CONTIG_FLOOR) {
++        uint32_t free_bytes = 0;
++        for (int i = 0; i < g_contig_block_count; i++)
++            if (g_contig_blocks[i].free) free_bytes += g_contig_blocks[i].size;
+         fprintf(stderr, "xbox_ContigAlloc: out of contiguous memory "
+-                "(requested %u, %u free of %u)\n",
+-                size, g_contig_next - XBOX_CONTIG_FLOOR,
+-                (unsigned)(XBOX_CONTIG_TOP - XBOX_CONTIG_FLOOR));
++                "(requested %u align %u, %u unreserved + %u free in %d blocks, of %u)\n",
++                size, alignment, g_contig_next - XBOX_CONTIG_FLOOR, free_bytes,
++                g_contig_block_count, (unsigned)(XBOX_CONTIG_TOP - XBOX_CONTIG_FLOOR));
++        return 0;
++    }
++    if (g_contig_block_count + 2 > XBOX_CONTIG_MAX_BLOCKS) {
++        fprintf(stderr, "xbox_ContigAlloc: block table full (%d entries, requested %u)\n",
++                g_contig_block_count, size);
+         return 0;
+     }
+     result = (g_contig_next - size) & ~(alignment - 1);
+-    if (result < XBOX_CONTIG_FLOOR) {
+-        fprintf(stderr, "xbox_ContigAlloc: out of contiguous memory "
+-                "(requested %u align %u, %u free of %u)\n",
+-                size, alignment, g_contig_next - XBOX_CONTIG_FLOOR,
+-                (unsigned)(XBOX_CONTIG_TOP - XBOX_CONTIG_FLOOR));
+-        return 0;
++
++    /* Insert at the bottom: the new block, then the alignment slack above it
++     * as a free entry so the table still covers every byte. */
++    {
++        uint32_t slack = g_contig_next - (result + size);
++        int extra = 1 + (slack != 0);
++        memmove(&g_contig_blocks[extra], &g_contig_blocks[0],
++                (size_t)g_contig_block_count * sizeof(g_contig_blocks[0]));
++        g_contig_blocks[0].addr = result;
++        g_contig_blocks[0].size = size;
++        g_contig_blocks[0].free = 0;
++        if (slack) {
++            g_contig_blocks[1].addr = result + size;
++            g_contig_blocks[1].size = slack;
++            g_contig_blocks[1].free = 1;
++        }
++        g_contig_block_count += extra;
+     }
+     g_contig_next = result;
+ 
+     /* The console hands out zeroed pages here and titles rely on it. */
+     memset((void *)((uintptr_t)result + g_memory_offset), 0, size);
+ 
+-    if (g_contig_block_count < XBOX_CONTIG_MAX_BLOCKS) {
+-        g_contig_blocks[g_contig_block_count].addr = result;
+-        g_contig_blocks[g_contig_block_count].size = size;
+-        g_contig_blocks[g_contig_block_count].free = 0;
+-        g_contig_block_count++;
+-    }
+-
+     g_contig_alloc_count++;
+     if (g_contig_alloc_count <= 32 || (g_contig_alloc_count % 512) == 0) {
+         fprintf(stderr, "  [CONTIG] #%d: size=%u align=%u → 0x%08X..0x%08X "
+@@ -1586,34 +1657,34 @@ uint32_t xbox_ContigAlloc(uint32_t size, uint32_t alignment)
+ 
+ void xbox_ContigFree(uint32_t xbox_va)
+ {
++    int lo = 0, hi = g_contig_block_count - 1, i = -1;
++
+     if (!xbox_va) {
+         return;
+     }
+-    for (int i = 0; i < g_contig_block_count; i++) {
+-        if (g_contig_blocks[i].addr != xbox_va || g_contig_blocks[i].free) {
+-            continue;
+-        }
+-        g_contig_blocks[i].free = 1;
+-
+-        /* Mirrored from xbox_HeapFree: index order is descending address
+-         * order, so blocks[i+1] sits immediately BELOW blocks[i]. */
+-        if (i + 1 < g_contig_block_count && g_contig_blocks[i + 1].free &&
+-            g_contig_blocks[i + 1].addr + g_contig_blocks[i + 1].size ==
+-                g_contig_blocks[i].addr) {
+-            g_contig_blocks[i + 1].size += g_contig_blocks[i].size;
+-            g_contig_blocks[i].size = 0;
+-            g_contig_blocks[i].addr = 0;
+-            return;
+-        }
+-        if (i > 0 && g_contig_blocks[i - 1].free &&
+-            g_contig_blocks[i].addr + g_contig_blocks[i].size ==
+-                g_contig_blocks[i - 1].addr) {
+-            g_contig_blocks[i].size += g_contig_blocks[i - 1].size;
+-            g_contig_blocks[i - 1].size = 0;
+-            g_contig_blocks[i - 1].addr = 0;
+-        }
++    while (lo <= hi) {
++        int mid = (lo + hi) / 2;
++        if (g_contig_blocks[mid].addr == xbox_va) { i = mid; break; }
++        if (g_contig_blocks[mid].addr < xbox_va) lo = mid + 1; else hi = mid - 1;
++    }
++    if (i < 0 || g_contig_blocks[i].free) {
+         return;
+     }
++    g_contig_blocks[i].free = 1;
++    if (i + 1 < g_contig_block_count && g_contig_blocks[i + 1].free) {
++        g_contig_blocks[i].size += g_contig_blocks[i + 1].size;
++        contig_remove(i + 1, 1);
++    }
++    if (i > 0 && g_contig_blocks[i - 1].free) {
++        g_contig_blocks[i - 1].size += g_contig_blocks[i].size;
++        contig_remove(i, 1);
++        i--;
++    }
++    /* Free space at the bottom goes back to the bump region. */
++    if (i == 0) {
++        g_contig_next = g_contig_blocks[0].addr + g_contig_blocks[0].size;
++        contig_remove(0, 1);
++    }
+ }
+ 
+ uint32_t xbox_AllocationSize(uint32_t xbox_va)
+diff --git a/tools/recomp/test_runtime_allocation_size.py b/tools/recomp/test_runtime_allocation_size.py
+index cbdb4f8..d8f6be5 100644
+--- a/tools/recomp/test_runtime_allocation_size.py
++++ b/tools/recomp/test_runtime_allocation_size.py
+@@ -43,8 +43,7 @@ class AllocationSizeTest(unittest.TestCase):
+         pieces = [
+             _extract(source, r"^#define XBOX_HEAP_MAX_BLOCKS .*?g_heap_block_count = 0;"),
+             _extract(source, r"^#define XBOX_CONTIG_FLOOR .*?^#define XBOX_CONTIG_TOP .*?$"),
+-            _extract(source, r"^static uint32_t g_contig_next = .*?g_contig_block_count = 0;"),
+-            _extract(source, r"^uint32_t xbox_ContigAlloc\(uint32_t size, uint32_t alignment\)\n\{.*?^\}"),
++            _extract(source, r"^static uint32_t g_contig_next = .*?^void xbox_ContigFree\(uint32_t xbox_va\)\n\{.*?^\}"),
+             _extract(source, r"^uint32_t xbox_AllocationSize\(uint32_t xbox_va\)\n\{.*?^\}"),
+         ]
+         harness = r"""
+diff --git a/tools/recomp/test_runtime_contig_reuse.py b/tools/recomp/test_runtime_contig_reuse.py
+new file mode 100644
+index 0000000..cd16819
+--- /dev/null
++++ b/tools/recomp/test_runtime_contig_reuse.py
+@@ -0,0 +1,130 @@
++"""Execute the real contiguous allocator through a load/unload churn.
++
++Regression guard: a reused free block was handed out whole, whatever its size,
++and freed blocks merged with only some neighbours. Gun Valkyrie frees and
++reallocates its stage textures on every load; after five loads the 63 MB window
++was down to 48 KB free and the next stage failed to load (r79). The window must
++come back whole once everything is freed, and a churn far larger than the
++window in total must keep fitting.
++"""
++import pathlib
++import random
++import re
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++
++
++def _extract(source, pattern):
++    match = re.search(pattern, source, re.M | re.S)
++    if not match:
++        raise AssertionError(f"not found in xbox_memory_layout.c: {pattern}")
++    return match.group(0)
++
++
++class ContigReuseTest(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cc = shutil.which("cc")
++        if not cc:
++            raise unittest.SkipTest("C compiler required")
++        source = (ROOT / "src/kernel/xbox_memory_layout.c").read_text()
++        pieces = [
++            _extract(source, r"^#define XBOX_CONTIG_FLOOR .*?^#define XBOX_CONTIG_TOP .*?$"),
++            _extract(source, r"^static uint32_t g_contig_next = .*?^void xbox_ContigFree\(uint32_t xbox_va\)\n\{.*?^\}"),
++        ]
++        harness = r"""
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#define XBOX_CONTIG_BASE 0x80000000u
++#define XBOX_CONTIG_SIZE (64u * 1024u * 1024u)
++static ptrdiff_t g_memory_offset;
++static void *g_contig_memory;
++static uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
++{ (void)size; (void)alignment; return 0; }
++""" + "\n".join(pieces) + r"""
++/* Commands on stdin: "a <id> <size> <align>" allocates, "f <id>" frees,
++ * "q" reports unreserved bytes and the table size. */
++static uint32_t live[100000];
++int main(void) {
++    char op; unsigned id, size, align;
++    g_contig_memory = malloc(XBOX_CONTIG_SIZE);
++    if (!g_contig_memory) return 2;
++    g_memory_offset = (ptrdiff_t)((uintptr_t)g_contig_memory - XBOX_CONTIG_BASE);
++    while (scanf(" %c", &op) == 1) {
++        if (op == 'a' && scanf("%u %u %u", &id, &size, &align) == 3) {
++            live[id] = xbox_ContigAlloc(size, align);
++            if (!live[id]) { printf("fail %u %u\n", id, size); return 1; }
++            if (live[id] % align) { printf("misaligned %u\n", id); return 1; }
++        } else if (op == 'f' && scanf("%u", &id) == 1) {
++            xbox_ContigFree(live[id]);
++            live[id] = 0;
++        } else if (op == 'q') {
++            printf("unreserved %u blocks %d\n", g_contig_next - XBOX_CONTIG_FLOOR,
++                   g_contig_block_count);
++        }
++    }
++    return 0;
++}
++"""
++        cls.tmp = tempfile.TemporaryDirectory()
++        cls.addClassCleanup(cls.tmp.cleanup)
++        path = pathlib.Path(cls.tmp.name)
++        (path / "contig.c").write_text(harness)
++        cls.binary = path / "contig"
++        subprocess.run([cc, "-std=c11", "-Wall", "-Werror", str(path / "contig.c"),
++                        "-o", str(cls.binary)], check=True)
++
++    def _run(self, script):
++        return subprocess.run([str(self.binary)], text=True, capture_output=True,
++                              input=script)
++
++    def test_stage_churn_keeps_fitting_and_returns_the_window(self):
++        rng = random.Random(1)
++        cmds, ident = [], 0
++        resident = []
++        # A resident set allocated once, like framebuffers and audio pools.
++        for _ in range(40):
++            cmds.append(f"a {ident} {rng.choice([4096, 65536, 1 << 20])} 4096")
++            resident.append(ident)
++            ident += 1
++        # Twenty stage loads of ~40 MB each in mixed sizes, freed in a
++        # different order than they were allocated.
++        for _ in range(20):
++            stage, total = [], 0
++            while total < 40 << 20:
++                size = rng.choice([1728, 8192, 32768, 131072, 393216, 1 << 20, 2 << 20])
++                align = rng.choice([4096, 4096, 16384, 65536])
++                cmds.append(f"a {ident} {size} {align}")
++                stage.append(ident)
++                ident += 1
++                total += size
++            rng.shuffle(stage)
++            cmds.extend(f"f {i}" for i in stage)
++        cmds.extend(f"f {i}" for i in resident)
++        cmds.append("q")
++        run = self._run("\n".join(cmds) + "\n")
++        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
++        floor_to_top = 63 * 1024 * 1024
++        self.assertEqual(run.stdout.split()[-4:], ["unreserved", str(floor_to_top),
++                                                    "blocks", "0"])
++
++    def test_small_request_takes_only_what_it_needs(self):
++        # Free a 2 MB block, take 4 KB from it, and the rest must still be
++        # available for a request just under 2 MB.
++        script = "a 0 2097152 4096\na 1 4096 4096\nf 0\na 2 4096 4096\n" \
++                 "a 3 2093056 4096\nq\n"
++        run = self._run(script)
++        self.assertEqual(run.returncode, 0, run.stdout)
++        unreserved = int(run.stdout.split()[1])
++        self.assertEqual(unreserved, 63 * 1024 * 1024 - 2097152 - 4096)
++
++
++if __name__ == "__main__":
++    unittest.main()

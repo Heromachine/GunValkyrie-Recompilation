@@ -1,0 +1,121 @@
+--- a/src/nv2a/nv2a_pgraph_d3d11.c
++++ b/src/nv2a/nv2a_pgraph_d3d11.c
+@@ -293,6 +293,8 @@
+     uint32_t blend_sfactor;
+     uint32_t blend_dfactor;
+     int cull_enable;
++    uint32_t cull_face;      /* NV097_SET_CULL_FACE: 0x404 FRONT, 0x405 BACK, 0x408 both (0 = BACK) */
++    uint32_t front_face;     /* NV097_SET_FRONT_FACE: 0x900 CW, 0x901 CCW (0 = CW) */
+     int alpha_test;
+     uint32_t color_mask;
+     uint32_t depth_func;     /* GL compare enum (0x0200 NEVER .. 0x0207 ALWAYS) */
+@@ -508,6 +510,7 @@
+  *   XBOXRECOMP_DBG_LIGHTS=<inputs>    in a [SURF] trace, that program's light block c96..c159
+  *   XBOXRECOMP_DBG_NOGAMMA=1          show the frame without the title's gamma ramp
+  *   XBOXRECOMP_DBG_BRIGHTNESS=<-90..100> override the player's brightness (XBOXRECOMP_BRIGHTNESS)
++ *   XBOXRECOMP_DBG_NOCULL=1           draw back faces too (no culling, as before cull support)
+  * (XBOXRECOMP_DBG_FOGF=<f> lives in d3d8_vsh.c: force the fog factor.) */
+ static struct {
+     long skiptex;
+@@ -526,6 +529,7 @@
+     int nogamma;        /* XBOXRECOMP_DBG_NOGAMMA=1: show the frame without the title's gamma ramp */
+     long brightness;    /* XBOXRECOMP_DBG_BRIGHTNESS=<-90..100>: override the player's brightness;
+                          * BRIGHTNESS_UNSET when not given */
++    int nocull;         /* XBOXRECOMP_DBG_NOCULL=1: ignore the title's cull state */
+ } g_dbg = { -1, 0, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, -1, 0, -1000 };
+ #define BRIGHTNESS_UNSET (-1000)
+ 
+@@ -585,6 +589,7 @@
+     g_dbg.constdiff = (e = dbg_get("XBOXRECOMP_DBG_CONSTDIFF")) ? strtol(e, NULL, 0) : -1;
+     g_dbg.dumpz = (e = dbg_get("XBOXRECOMP_DBG_DUMPZ")) ? (uint32_t)strtoul(e, NULL, 0) : 0;
+     g_dbg.noff = dbg_get("XBOXRECOMP_DBG_NOFF") != NULL;
++    g_dbg.nocull = dbg_get("XBOXRECOMP_DBG_NOCULL") != NULL;
+ }
+ 
+ /* TRACE=<token> in the switch file: each new token traces the next 30
+@@ -3741,6 +3746,26 @@
+ 
+ /* The title's depth, stencil, colour-mask and blend state, as D3D8 render
+  * states for d3d8_states_apply() to build D3D11 state objects from. */
++/* The D3D cull mode for the title's NV2A cull state. NV2A's CW and CCW are
++ * the winding as seen on screen, D3D's sense: the Xbox default (front CW,
++ * cull BACK) is D3DCULL_CCW. Screen y points down from the vertex program
++ * through to the render target here (xemu's (2*xy - size) / size mapping in
++ * d3d8_vsh.c), and quads and fans are split keeping their winding, so the
++ * winding D3D11 tests is the one the title drew. Checked on Gun Valkyrie,
++ * which culls every draw (enabled, BACK, front CW): its 2D overlays, menus,
++ * cutscenes and levels all draw under this mapping.
++ * Cull FRONT_AND_BACK is handled by the caller: no triangles are drawn. */
++static DWORD nv2a_cull_mode(void)
++{
++    int front_cw, cull_cw;
++
++    if (g_dbg.nocull || !g_pg.cull_enable)
++        return D3DCULL_NONE;
++    front_cw = g_pg.front_face != NV097_SET_FRONT_FACE_V_CCW;
++    cull_cw = g_pg.cull_face == NV097_SET_CULL_FACE_V_FRONT ? front_cw : !front_cw;
++    return cull_cw ? D3DCULL_CW : D3DCULL_CCW;
++}
++
+ static void apply_raster_state(IDirect3DDevice8 *dev)
+ {
+     int have_zeta = g_bound_zeta >= 0;
+@@ -4021,6 +4046,11 @@
+ 
+     if (g_dbg.skiptex >= 0 && g_pg.tex[0].enabled && g_pg.tex[0].offset == (uint32_t)g_dbg.skiptex)
+         return;
++    /* Both faces culled: NV2A draws no triangles (nv2a_cull_mode()). */
++    if (!g_dbg.nocull && g_pg.cull_enable && g_pg.cull_face == NV097_SET_CULL_FACE_V_FRONT_AND_BACK &&
++        (actual_prim_type == D3DPT_TRIANGLELIST || actual_prim_type == D3DPT_TRIANGLESTRIP ||
++         actual_prim_type == D3DPT_TRIANGLEFAN))
++        return;
+     if (g_dbg.nolightpass && g_pg.blend_enable && g_pg.blend_sfactor == 0 && g_pg.blend_dfactor == 0x0301)
+         return;
+     if (g_dbg.nomasked && g_pg.color_mask == 0 && g_pg.surf_color_offset != 0)
+@@ -4653,9 +4683,7 @@
+     IDirect3DDevice8 *dev = xbox_GetD3DDevice();
+     if (!dev) return;
+ 
+-    /* Depth, stencil and colour mask as the title set them. Culling stays
+-     * off: NV2A's front-face convention against this backend's y-down clip
+-     * mapping is unverified, and drawing a back face is only overdraw. */
++    /* Depth, stencil and colour mask as the title set them. */
+     apply_raster_state(dev);
+     /* NV2A clamps depth rather than clipping to it (xemu's zvalue clamp
+      * with depth_clipping off). Clipping cut holes in close-up models whose
+@@ -4666,7 +4694,11 @@
+     if (g_dbg.eqle && g_pg.depth_func == 0x0202)
+         dev->lpVtbl->SetRenderState(dev, D3DRS_ZFUNC, 4);
+     dev->lpVtbl->SetRenderState(dev, D3DRS_LIGHTING, FALSE);
+-    dev->lpVtbl->SetRenderState(dev, D3DRS_CULLMODE, D3DCULL_NONE);
++    /* Culling as the title set it. Back faces are not just overdraw: a
++     * cutscene camera can sit behind a wall the title relies on culling to
++     * see through. Gun Valkyrie's New Game opening does, and the back of
++     * Kelly's room wall covered her close-ups (a plain dark-brown screen). */
++    dev->lpVtbl->SetRenderState(dev, D3DRS_CULLMODE, nv2a_cull_mode());
+     /* The title's own blend state. Forcing SRCALPHA/INVSRCALPHA on for every
+      * draw made opaque world geometry, whose vertex program leaves alpha at
+      * 0, fully transparent while alpha-carrying HUD quads still showed. */
+@@ -5026,6 +5058,14 @@
+         g_pg.cull_enable = param ? 1 : 0;
+         return 1;
+ 
++    case NV097_SET_CULL_FACE:
++        g_pg.cull_face = param;
++        return 1;
++
++    case NV097_SET_FRONT_FACE:
++        g_pg.front_face = param;
++        return 1;
++
+     case NV097_SET_ALPHA_TEST_ENABLE:
+         g_pg.alpha_test = param ? 1 : 0;
+         return 1;
+@@ -5558,7 +5598,6 @@
+             method == 0x0100 ||                        /* NO_OPERATION */
+             method == 0x0110 ||                        /* WAIT_FOR_IDLE */
+             method == 0x0180 ||                        /* SET_CONTEXT_DMA_NOTIFIES */
+-            method == 0x039C ||                        /* SET_CULL_FACE (winding) */
+             /* The flip group, previously written 0x18 low (0x0108-0x0118): it
+              * ignored three methods the title never sends and let the real
+              * ones fall through as unhandled. 0x0130 FLIP_STALL is absent on

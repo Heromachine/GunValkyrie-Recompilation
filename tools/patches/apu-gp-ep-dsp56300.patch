@@ -1,0 +1,827 @@
+diff --git a/src/apu/CMakeLists.txt b/src/apu/CMakeLists.txt
+index d164545..73151ba 100644
+--- a/src/apu/CMakeLists.txt
++++ b/src/apu/CMakeLists.txt
+@@ -15,6 +15,23 @@ add_library(xbox_apu STATIC
+ 
+ target_include_directories(xbox_apu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+ 
++# GP/EP: the title's own DSP programs on Matt Borgerson's dsp56300 JIT
++# (MIT; prebuilt static archive from github.com/mborgerson/dsp56300
++# releases, the same library xemu uses). Point XBOXRECOMP_DSP56300_DIR at
++# an extracted package (include/dsp56300.h, lib/libdsp56300_emu_ffi.a).
++# Without it apu_dsp.c keeps its passthrough stand-in.
++set(XBOXRECOMP_DSP56300_DIR "" CACHE PATH "Extracted dsp56300 package for the APU GP/EP")
++if(XBOXRECOMP_DSP56300_DIR)
++    target_sources(xbox_apu PRIVATE apu_gp_ep.c)
++    target_compile_definitions(xbox_apu PRIVATE XBOXRECOMP_HAVE_DSP56300=1)
++    target_include_directories(xbox_apu PRIVATE ${XBOXRECOMP_DSP56300_DIR}/include)
++    target_link_libraries(xbox_apu PRIVATE ${XBOXRECOMP_DSP56300_DIR}/lib/libdsp56300_emu_ffi.a)
++    if(WIN32)
++        # Rust std on windows-gnu
++        target_link_libraries(xbox_apu PRIVATE ws2_32 userenv ntdll bcrypt advapi32 synchronization)
++    endif()
++endif()
++
+ # qemu_shim.h lives in nv2a/ - shared QEMU type abstraction
+ target_include_directories(xbox_apu PRIVATE
+     ${CMAKE_CURRENT_SOURCE_DIR}/../nv2a
+diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
+index 7c53b01..04346a0 100644
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -24,6 +24,9 @@
+ #include "apu.h"
+ #include "apu_xaudio2.h"
+ #include "fpconv.h"
++#ifdef XBOXRECOMP_HAVE_DSP56300
++#include "apu_gp_ep.h"
++#endif
+ 
+ /* ============================================================
+  * Globals
+@@ -946,7 +949,14 @@ void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
+             mcpx_apu_write(d, addr, val, size);
+         }
+     }
+-    /* GP (0x30000) and EP (0x50000) regions ignored for now */
++#ifdef XBOXRECOMP_HAVE_DSP56300
++    else if (is_write && ((addr >= 0x3F000 && addr < 0x40000) ||
++                          (addr >= 0x5F000 && addr < 0x60000))) {
++        mcpx_apu_gp_ep_reg_write(d, addr < 0x40000, addr & 0xFFFF, (uint32_t)val);
++    }
++#endif
++    /* The rest of GP (0x30000) and EP (0x50000) is plain RAM, not trapped;
++     * with the DSP library apu_gp_ep.c runs the DSPs on that memory. */
+ }
+ 
+ /* ============================================================
+@@ -962,6 +972,10 @@ uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size)
+     } else if (addr < 0x20000) {
+         return mcpx_apu_read(d, (hwaddr)addr, size);
+     }
++#ifdef XBOXRECOMP_HAVE_DSP56300
++    if ((addr >= 0x3F000 && addr < 0x40000) || (addr >= 0x5F000 && addr < 0x60000))
++        return mcpx_apu_gp_ep_reg_read(d, addr < 0x40000, addr & 0xFFFF);
++#endif
+     return 0;
+ }
+ 
+diff --git a/src/apu/apu_gp_ep.c b/src/apu/apu_gp_ep.c
+new file mode 100644
+index 0000000..3c13ad2
+--- /dev/null
++++ b/src/apu/apu_gp_ep.c
+@@ -0,0 +1,675 @@
++/*
++ * MCPX APU GP/EP - the title's own DSP programs on a DSP56300 emulator
++ *
++ * Runs the Global Processor (effects: I3DL2 reverb, crosstalk, the
++ * front/back copy) and the Encode Processor (stereo/AC3 output) the way
++ * xemu does, on Matt Borgerson's dsp56300 JIT library (MIT, prebuilt
++ * static archive; XBOXRECOMP_DSP56300_DIR at configure time). Without it,
++ * or with XBOXRECOMP_APU_DSP=0, apu_dsp.c keeps its passthrough stand-in.
++ *
++ * The GP (APU +0x30000) and EP (+0x50000) windows are not trapped: they are
++ * plain RAM in this runtime (xbox_memory_layout.c), and DSOUND memcpys
++ * through them. On hardware those windows ARE the DSPs' memories, one
++ * 32-bit word per 24-bit DSP word (XMEM +0x0000, YMEM +0x6000, PMEM
++ * +0xA000), so the JIT's X/Y/P buffers are pointed straight at them and
++ * the title's own stores land in DSP memory. Only the page holding the reset
++ * word (+0xFFFC) is trapped, so every reset pulse is seen.
++ *
++ * Ported from xemu hw/xbox/mcpx/apu/dsp/{dsp.c,dsp_jit.c,dsp_dma.c,gp_ep.c}:
++ *
++ * Copyright (c) 2012 espes
++ * Copyright (c) 2015 espes
++ * Copyright (c) 2018-2019 Jannik Vogel
++ * Copyright (c) 2019-2025 Matt Borgerson
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ */
++
++#include "apu_state.h"
++#include "apu_gp_ep.h"
++#include "fpconv.h"
++
++#include <dsp56300.h>
++
++#define XR_APU_VA 0xFE800000u
++
++#define XR_INTERRUPT_START_FRAME (1 << 1)
++#define XR_INTERRUPT_DMA_EOL (1 << 7)
++
++#define XR_DMA_CONTROL_ACTION 0x7
++#define XR_DMA_CONTROL_ACTION_START 1
++#define XR_DMA_CONTROL_ACTION_STOP 2
++#define XR_DMA_CONTROL_ACTION_FREEZE 3
++#define XR_DMA_CONTROL_ACTION_UNFREEZE 4
++#define XR_DMA_CONTROL_FROZEN (1 << 3)
++#define XR_DMA_CONTROL_RUNNING (1 << 4)
++#define XR_DMA_CONTROL_STOPPED (1 << 5)
++#define XR_NODE_POINTER_VAL 0x3fff
++#define XR_NODE_POINTER_EOL (1 << 14)
++#define XR_NODE_CONTROL_DIRECTION (1 << 1)
++
++typedef struct XrDsp {
++    MCPXAPUState *d;
++    bool is_gp;
++    uint8_t *window;        /* host view of the GP/EP MMIO window */
++    uint32_t rst_seen;      /* last reset word acted on */
++    Dsp56300Jit *jit;
++    uint32_t *xram, *yram, *pram;
++    uint32_t interrupts;
++    /* DMA engine (xemu dsp_dma.c) */
++    uint32_t dma_configuration, dma_control, dma_start_block, dma_next_block;
++    bool dma_eol;
++    uint32_t dma_read_count;
++} XrDsp;
++
++static XrDsp *g_gp, *g_ep;
++static int g_enabled = -1;
++/* Guest MMIO writes to GP/EP memory come from the title's threads while the
++ * APU thread runs the programs; this keeps the JIT single-threaded. */
++static QemuMutex g_dsp_lock;
++static unsigned g_dsp_faults;
++
++static void dsp_fault(const char *what, uint32_t a, uint32_t b)
++{
++    if (g_dsp_faults++ < 16)
++        fprintf(stderr, "[APU-DSP] %s (0x%X, 0x%X)\n", what, a, b);
++}
++
++/* ---------- system memory: scatter-gather pages ---------- */
++
++static void scatter_gather_rw(hwaddr sge_base, unsigned int max_sge,
++                              uint8_t *ptr, uint32_t addr, size_t len, bool dir)
++{
++    unsigned int page_entry = addr / TARGET_PAGE_SIZE;
++    unsigned int offset_in_page = addr % TARGET_PAGE_SIZE;
++    unsigned int bytes_to_copy = TARGET_PAGE_SIZE - offset_in_page;
++
++    while (len > 0) {
++        if (page_entry > max_sge) {
++            dsp_fault("scatter-gather entry past table", page_entry, max_sge);
++            if (!dir) memset(ptr, 0, len);
++            return;
++        }
++        uint32_t prd = ldl_le_phys(address_space_memory, sge_base + page_entry * 8);
++        if (bytes_to_copy > len) bytes_to_copy = (unsigned int)len;
++        uint8_t *host = (uint8_t *)apu_phys_ptr((hwaddr)prd + offset_in_page);
++        if (!host) {
++            dsp_fault("scatter-gather page not in RAM", prd, offset_in_page);
++            if (!dir) memset(ptr, 0, bytes_to_copy);
++        } else if (dir) {
++            memcpy(host, ptr, bytes_to_copy);
++        } else {
++            memcpy(ptr, host, bytes_to_copy);
++        }
++        ptr += bytes_to_copy;
++        len -= bytes_to_copy;
++        page_entry += 1;
++        bytes_to_copy = TARGET_PAGE_SIZE;
++        offset_in_page = 0;
++    }
++}
++
++static unsigned g_scratch_calls[2][2];
++
++static void scratch_rw(XrDsp *s, uint8_t *ptr, uint32_t addr, size_t len, bool dir)
++{
++    MCPXAPUState *d = s->d;
++    g_scratch_calls[s->is_gp][dir]++;
++    if (s->is_gp)
++        scatter_gather_rw(d->regs[NV_PAPU_GPSADDR], d->regs[NV_PAPU_GPSMAXSGE],
++                          ptr, addr, len, dir);
++    else
++        scatter_gather_rw(d->regs[NV_PAPU_EPSADDR], d->regs[NV_PAPU_EPSMAXSGE],
++                          ptr, addr, len, dir);
++}
++
++static uint32_t circular_scatter_gather_rw(hwaddr sge_base, unsigned int max_sge,
++                                           uint8_t *ptr, uint32_t base,
++                                           uint32_t end, uint32_t cur,
++                                           size_t len, bool dir)
++{
++    if (end <= base) {
++        dsp_fault("empty circular FIFO", base, end);
++        return cur;
++    }
++    while (len > 0) {
++        unsigned int bytes_to_copy = end - cur;
++        if (bytes_to_copy > len) bytes_to_copy = (unsigned int)len;
++        scatter_gather_rw(sge_base, max_sge, ptr, cur, bytes_to_copy, dir);
++        ptr += bytes_to_copy;
++        len -= bytes_to_copy;
++        cur += bytes_to_copy;
++        if (cur >= end) cur = base;
++    }
++    return cur;
++}
++
++static const int16_t ep_silence[256][2] = { { 0 } };
++
++/* FIFO traffic for the ~5 s report: [gp][dir][index] calls and last length */
++static unsigned g_fifo_calls[2][2][4];
++static size_t g_fifo_len[2][2][4];
++
++static void fifo_rw(XrDsp *s, uint8_t *ptr, unsigned int index, size_t len, bool dir)
++{
++    MCPXAPUState *d = s->d;
++    if (index < 4) {
++        g_fifo_calls[s->is_gp][dir][index]++;
++        g_fifo_len[s->is_gp][dir][index] = len;
++    }
++    uint32_t base, end;
++    hwaddr cur_reg;
++
++    if (s->is_gp) {
++        if (dir) {
++            if (index >= GP_OUTPUT_FIFO_COUNT) { dsp_fault("GP out FIFO", index, 0); return; }
++            base = GET_MASK(d->regs[NV_PAPU_GPOFBASE0 + 0x10 * index], NV_PAPU_GPOFBASE0_VALUE);
++            end = GET_MASK(d->regs[NV_PAPU_GPOFEND0 + 0x10 * index], NV_PAPU_GPOFEND0_VALUE);
++            cur_reg = NV_PAPU_GPOFCUR0 + 0x10 * index;
++        } else {
++            if (index >= GP_INPUT_FIFO_COUNT) { dsp_fault("GP in FIFO", index, 0); return; }
++            base = GET_MASK(d->regs[NV_PAPU_GPIFBASE0 + 0x10 * index], NV_PAPU_GPOFBASE0_VALUE);
++            end = GET_MASK(d->regs[NV_PAPU_GPIFEND0 + 0x10 * index], NV_PAPU_GPOFEND0_VALUE);
++            cur_reg = NV_PAPU_GPIFCUR0 + 0x10 * index;
++        }
++    } else {
++        if (dir) {
++            if (index >= EP_OUTPUT_FIFO_COUNT) { dsp_fault("EP out FIFO", index, 0); return; }
++            base = GET_MASK(d->regs[NV_PAPU_EPOFBASE0 + 0x10 * index], NV_PAPU_GPOFBASE0_VALUE);
++            end = GET_MASK(d->regs[NV_PAPU_EPOFEND0 + 0x10 * index], NV_PAPU_GPOFEND0_VALUE);
++            cur_reg = NV_PAPU_EPOFCUR0 + 0x10 * index;
++        } else {
++            if (index >= EP_INPUT_FIFO_COUNT) { dsp_fault("EP in FIFO", index, 0); return; }
++            base = GET_MASK(d->regs[NV_PAPU_EPIFBASE0 + 0x10 * index], NV_PAPU_GPOFBASE0_VALUE);
++            end = GET_MASK(d->regs[NV_PAPU_EPIFEND0 + 0x10 * index], NV_PAPU_GPOFEND0_VALUE);
++            cur_reg = NV_PAPU_EPIFCUR0 + 0x10 * index;
++        }
++        /* EP output FIFO 0 is the speaker feed: it goes to the host and the
++         * guest's FIFO gets silence, as xemu's ep_sink_samples does. */
++        if (dir && index == 0 && len == sizeof(d->monitor.frame_buf)) {
++            memcpy(d->monitor.frame_buf, ptr, len);
++            ptr = (uint8_t *)ep_silence;
++        }
++    }
++
++    uint32_t cur = GET_MASK(d->regs[cur_reg], NV_PAPU_GPOFCUR0_VALUE);
++    if (cur >= end && end > base) cur = base + (cur - base) % (end - base);
++    if (cur < base) cur = base;
++
++    cur = circular_scatter_gather_rw(s->is_gp ? d->regs[NV_PAPU_GPFADDR] : d->regs[NV_PAPU_EPFADDR],
++                                     s->is_gp ? d->regs[NV_PAPU_GPFMAXSGE] : d->regs[NV_PAPU_EPFMAXSGE],
++                                     ptr, base, end, cur, len, dir);
++    SET_MASK(d->regs[cur_reg], NV_PAPU_GPOFCUR0_VALUE, cur);
++}
++
++/* ---------- DSP DMA (xemu dsp_dma.c) ---------- */
++
++static uint32_t mem_rd(XrDsp *s, int space, uint32_t a)
++{
++    return dsp56300_read_memory(s->jit, (Dsp56300MemSpace)space, a);
++}
++
++static void mem_wr(XrDsp *s, int space, uint32_t a, uint32_t v)
++{
++    dsp56300_write_memory(s->jit, (Dsp56300MemSpace)space, a, v);
++}
++
++/* DMA addresses: X below 0x1800, Y at 0x1800, P at 0x2800. */
++static bool dma_space(uint32_t a, int *space, uint32_t *addr)
++{
++    if (a < 0x1800) { *space = 0; *addr = a; return true; }
++    if (a >= 0x1800 && a < 0x2000) { *space = 1; *addr = a - 0x1800; return true; }
++    if (a >= 0x2800 && a < 0x3800) { *space = 2; *addr = a - 0x2800; return true; }
++    return false;
++}
++
++static void scratch_circular_copy(XrDsp *s, uint32_t scratch_base,
++                                  uint32_t *scratch_offset, uint32_t scratch_size,
++                                  uint32_t transfer_size, uint8_t *buf, bool dir)
++{
++    if (*scratch_offset >= scratch_size) *scratch_offset = 0;
++    uint32_t buf_offset = 0;
++    while (transfer_size > 0) {
++        uint32_t chunk = scratch_size - *scratch_offset;
++        if (chunk > transfer_size) chunk = transfer_size;
++        scratch_rw(s, &buf[buf_offset], scratch_base + *scratch_offset, chunk, dir);
++        *scratch_offset += chunk;
++        if (*scratch_offset >= scratch_size) *scratch_offset = 0;
++        transfer_size -= chunk;
++        buf_offset += chunk;
++    }
++}
++
++static void dsp_dma_run(XrDsp *s)
++{
++    static uint8_t *buf;
++    static size_t buf_size;
++
++    if (!(s->dma_control & XR_DMA_CONTROL_RUNNING) || (s->dma_control & XR_DMA_CONTROL_FROZEN))
++        return;
++
++    while (!(s->dma_next_block & XR_NODE_POINTER_EOL)) {
++        uint32_t addr = s->dma_next_block & XR_NODE_POINTER_VAL;
++        int block_space, mem_space;
++        uint32_t block_addr, mem_address;
++        if (!dma_space(addr, &block_space, &block_addr)) {
++            dsp_fault("DMA block out of range", addr, 0);
++            s->dma_next_block |= XR_NODE_POINTER_EOL;
++            return;
++        }
++
++        uint32_t next_block = mem_rd(s, block_space, block_addr);
++        uint32_t control = mem_rd(s, block_space, block_addr + 1);
++        uint32_t count = mem_rd(s, block_space, block_addr + 2);
++        uint32_t dsp_offset = mem_rd(s, block_space, block_addr + 3);
++        uint32_t scratch_offset = mem_rd(s, block_space, block_addr + 4);
++        uint32_t scratch_base = mem_rd(s, block_space, block_addr + 5);
++        uint32_t scratch_size = mem_rd(s, block_space, block_addr + 6) + 1;
++
++        s->dma_next_block = next_block;
++        if (s->dma_next_block & XR_NODE_POINTER_EOL) s->dma_eol = true;
++
++        bool interleave = (control >> 0) & 1;
++        bool direction = control & XR_NODE_CONTROL_DIRECTION;
++        bool offset_writeback = (control >> 4) & 1;
++        uint32_t buf_id = (control >> 5) & 0xf;
++        uint32_t format = (control >> 10) & 0x7;
++        uint32_t channel_count = (count & 0xF) + 1;
++        uint32_t block_count = count >> 4;
++
++        unsigned int item_size;
++        uint32_t item_mask;
++        switch (format) {
++        case 0: item_size = 1; item_mask = 0x000000ff; break;
++        case 1: item_size = 2; item_mask = 0x0000ffff; break;
++        case 2:
++        case 6: item_size = 4; item_mask = 0x00ffffff; break;
++        default:
++            dsp_fault("DMA format", format, control);
++            continue;
++        }
++        if (!dma_space(dsp_offset, &mem_space, &mem_address)) {
++            dsp_fault("DMA offset out of range", dsp_offset, count);
++            continue;
++        }
++
++        size_t transfer_size = (size_t)count * item_size;
++        if (transfer_size > buf_size) {
++            free(buf);
++            buf = (uint8_t *)malloc(transfer_size);
++            buf_size = buf ? transfer_size : 0;
++            if (!buf) return;
++        }
++        uint32_t scratch_addr = scratch_base + scratch_offset;
++
++        if (direction) {
++            if (interleave) {
++                transfer_size = (size_t)block_count * item_size * channel_count;
++                for (uint32_t i = 0; i < block_count; i++)
++                    for (uint32_t ch = 0; ch < channel_count; ch++) {
++                        uint32_t v = mem_rd(s, mem_space, mem_address + ch * block_count + i);
++                        if (item_size == 2)
++                            *(uint16_t *)(buf + i * 2 * channel_count + ch * 2) = (uint16_t)(v >> 8);
++                        else if (item_size == 4)
++                            *(uint32_t *)(buf + i * 4 * channel_count + ch * 4) = v;
++                    }
++            } else {
++                for (uint32_t i = 0; i < count; i++) {
++                    uint32_t v = mem_rd(s, mem_space, mem_address + i);
++                    if (item_size == 2) *(uint16_t *)(buf + i * 2) = (uint16_t)(v >> 8);
++                    else if (item_size == 4) *(uint32_t *)(buf + i * 4) = v;
++                    else buf[i] = (uint8_t)v;
++                }
++            }
++            if (buf_id <= 3) fifo_rw(s, buf, buf_id, transfer_size, true);
++            else if (buf_id == 0xE)
++                scratch_circular_copy(s, scratch_base, &scratch_offset, scratch_size,
++                                      (uint32_t)transfer_size, buf, true);
++            else if (buf_id == 0xF) scratch_rw(s, buf, scratch_addr, transfer_size, true);
++            else dsp_fault("DMA write buffer", buf_id, control);
++        } else {
++            if (buf_id == 0xE)
++                scratch_circular_copy(s, scratch_base, &scratch_offset, scratch_size,
++                                      (uint32_t)transfer_size, buf, false);
++            else if (buf_id == 0xF) scratch_rw(s, buf, scratch_addr, transfer_size, false);
++            else { dsp_fault("DMA read buffer", buf_id, control); continue; }
++            for (uint32_t i = 0; i < count; i++) {
++                uint32_t v;
++                if (item_size == 2) v = (uint32_t)(*(uint16_t *)(buf + i * 2)) << 8;
++                else if (item_size == 4) v = (*(uint32_t *)(buf + i * 4)) & item_mask;
++                else v = buf[i];
++                mem_wr(s, mem_space, mem_address + i, v);
++            }
++        }
++        if (offset_writeback) mem_wr(s, block_space, block_addr + 4, scratch_offset);
++    }
++}
++
++static uint32_t dma_read(XrDsp *s, int reg)
++{
++    switch (reg) {
++    case 0: return s->dma_configuration;
++    case 1:
++        if (s->dma_control & XR_DMA_CONTROL_RUNNING) {
++            if (++s->dma_read_count > 2) {
++                s->dma_control &= ~XR_DMA_CONTROL_RUNNING;
++                s->dma_control |= XR_DMA_CONTROL_STOPPED;
++                s->dma_read_count = 0;
++            }
++        }
++        return s->dma_control;
++    case 2: return s->dma_start_block;
++    default: return s->dma_next_block;
++    }
++}
++
++static void dma_write(XrDsp *s, int reg, uint32_t v)
++{
++    switch (reg) {
++    case 0: s->dma_configuration = v; break;
++    case 1:
++        switch (v & XR_DMA_CONTROL_ACTION) {
++        case XR_DMA_CONTROL_ACTION_START:
++            s->dma_control |= XR_DMA_CONTROL_RUNNING;
++            s->dma_control &= ~XR_DMA_CONTROL_STOPPED;
++            s->dma_read_count = 0;
++            break;
++        case XR_DMA_CONTROL_ACTION_STOP:
++            s->dma_control |= XR_DMA_CONTROL_STOPPED;
++            s->dma_control &= ~XR_DMA_CONTROL_RUNNING;
++            break;
++        case XR_DMA_CONTROL_ACTION_FREEZE: s->dma_control |= XR_DMA_CONTROL_FROZEN; break;
++        case XR_DMA_CONTROL_ACTION_UNFREEZE: s->dma_control &= ~XR_DMA_CONTROL_FROZEN; break;
++        default: dsp_fault("DMA control action", v, 0); break;
++        }
++        dsp_dma_run(s);
++        break;
++    case 2: s->dma_start_block = v; break;
++    default: s->dma_next_block = v; break;
++    }
++}
++
++/* ---------- peripherals (xemu dsp.c) ---------- */
++
++static uint32_t periph_read(void *opaque, uint32_t address)
++{
++    XrDsp *s = (XrDsp *)opaque;
++    switch (address) {
++    case 0xFFFFB3: return 0;
++    case 0xFFFFC5: return s->interrupts | (s->dma_eol ? XR_INTERRUPT_DMA_EOL : 0);
++    case 0xFFFFD4: return dma_read(s, 3);
++    case 0xFFFFD5: return dma_read(s, 2);
++    case 0xFFFFD6: return dma_read(s, 1);
++    case 0xFFFFD7: return dma_read(s, 0);
++    }
++    return 0xababa;
++}
++
++static void periph_write(void *opaque, uint32_t address, uint32_t value)
++{
++    XrDsp *s = (XrDsp *)opaque;
++    switch (address) {
++    case 0xFFFFC4:
++        if (value & 1) dsp56300_set_halt_requested(s->jit, true);
++        break;
++    case 0xFFFFC5:
++        s->interrupts &= ~value;
++        if (value & XR_INTERRUPT_DMA_EOL) s->dma_eol = false;
++        break;
++    case 0xFFFFD4: dma_write(s, 3, value); break;
++    case 0xFFFFD5: dma_write(s, 2, value); break;
++    case 0xFFFFD6: dma_write(s, 1, value); break;
++    case 0xFFFFD7: dma_write(s, 0, value); break;
++    }
++}
++
++/* ---------- JIT backend (xemu dsp_jit.c) ---------- */
++
++static XrDsp *xr_dsp_create(MCPXAPUState *d, bool is_gp, uint8_t *window)
++{
++    XrDsp *s = (XrDsp *)calloc(1, sizeof(XrDsp));
++    if (!s) return NULL;
++    s->d = d;
++    s->is_gp = is_gp;
++    s->window = window;
++    s->xram = (uint32_t *)(window + NV_PAPU_GPXMEM);
++    s->yram = (uint32_t *)(window + NV_PAPU_GPYMEM);
++    s->pram = (uint32_t *)(window + NV_PAPU_GPPMEM);
++    /* xemu fills fresh DSP memory with 0xCA; match it so the programs see
++     * the same uninitialised words (this runs before the title boots). */
++    memset(s->xram, 0xCA, 0x1000 * 4);
++    memset(s->yram, 0xCA, 0x800 * 4);
++    memset(s->pram, 0xCA, 0x1000 * 4);
++
++    /* X: XRAM [0, 0x1000), mixbuf alias [0x1400, 0x1800) = xram[0xC00..],
++     * peripherals at 0xFFFF80. */
++    Dsp56300MemoryRegion x_regions[3];
++    memset(x_regions, 0, sizeof(x_regions));
++    x_regions[0].start = 0x0000; x_regions[0].end = 0x1000;
++    x_regions[0].kind = DSP56300_REGION_BUFFER;
++    x_regions[0].data.buffer.base = s->xram; x_regions[0].data.buffer.offset = 0;
++    x_regions[1].start = 0x1400; x_regions[1].end = 0x1800;
++    x_regions[1].kind = DSP56300_REGION_BUFFER;
++    x_regions[1].data.buffer.base = s->xram; x_regions[1].data.buffer.offset = 0xC00;
++    x_regions[2].start = 0xFFFF80; x_regions[2].end = 0x1000000;
++    x_regions[2].kind = DSP56300_REGION_CALLBACK;
++    x_regions[2].data.callback.opaque = s;
++    x_regions[2].data.callback.read = periph_read;
++    x_regions[2].data.callback.write = periph_write;
++
++    Dsp56300MemoryRegion y_region;
++    memset(&y_region, 0, sizeof(y_region));
++    y_region.start = 0; y_region.end = 0x0800;
++    y_region.kind = DSP56300_REGION_BUFFER;
++    y_region.data.buffer.base = s->yram;
++
++    Dsp56300MemoryRegion p_region;
++    memset(&p_region, 0, sizeof(p_region));
++    p_region.start = 0; p_region.end = 0x1000;
++    p_region.kind = DSP56300_REGION_BUFFER;
++    p_region.data.buffer.base = s->pram;
++
++    Dsp56300CreateInfo info;
++    memset(&info, 0, sizeof(info));
++    info.memory_map.x_regions = x_regions; info.memory_map.x_count = 3;
++    info.memory_map.y_regions = &y_region; info.memory_map.y_count = 1;
++    info.memory_map.p_regions = &p_region; info.memory_map.p_count = 1;
++
++    s->jit = dsp56300_create(&info);
++    if (!s->jit) return NULL;
++    dsp56300_reset(s->jit);
++    return s;
++}
++
++static void xr_dsp_bootstrap(XrDsp *s)
++{
++    /* The resident loader sits in the first 0x800 words of scratch. */
++    scratch_rw(s, (uint8_t *)s->pram, 0, 0x800 * 4, false);
++    for (int i = 0; i < 0x800; i++) s->pram[i] &= 0x00ffffff;
++    dsp56300_invalidate_cache(s->jit);
++}
++
++static void proc_rst_write(XrDsp *s, uint32_t oldval, uint32_t val)
++{
++    if (!(val & NV_PAPU_GPRST_GPRST) || !(val & NV_PAPU_GPRST_GPDSPRST)) {
++        dsp56300_reset(s->jit);
++    } else if ((!(oldval & NV_PAPU_GPRST_GPRST) || !(oldval & NV_PAPU_GPRST_GPDSPRST)) &&
++               (val & NV_PAPU_GPRST_GPRST) && (val & NV_PAPU_GPRST_GPDSPRST)) {
++        xr_dsp_bootstrap(s);
++    }
++}
++
++static bool running(XrDsp *s)
++{
++    uint32_t rst = s->rst_seen;
++    return (rst & NV_PAPU_GPRST_GPRST) && (rst & NV_PAPU_GPRST_GPDSPRST);
++}
++
++/* The title's write to a reset word (GP/EP window +0xFFFC). DSOUND pulses
++ * it, off then on, to load a new effects image when a level loads; the
++ * page holding it is trapped (mcpx_apu_gp_ep_init) so no pulse is missed.
++ * Polling it once per VP frame did miss them: the old program kept
++ * running, never cleared the loader's command word, and the title's sound
++ * thread waited on it forever (Gun Valkyrie: level 2 silent, then frozen
++ * on returning to the briefing). */
++static void rst_write(XrDsp *s, uint32_t v)
++{
++    static unsigned logged;
++    if (logged++ < 64)
++        fprintf(stderr, "[APU-DSP] %s reset word 0x%X -> 0x%X\n", s->is_gp ? "GP" : "EP",
++                s->rst_seen, v);
++    proc_rst_write(s, s->rst_seen, v);
++    s->rst_seen = v;
++    if (s->is_gp) s->d->gp.regs[NV_PAPU_GPRST] = v;
++    else { s->d->ep.regs[NV_PAPU_EPRST] = v; s->d->ep_frame_div = 0; }
++}
++
++#define XR_RST_PAGE 0xF000u
++
++void mcpx_apu_gp_ep_reg_write(MCPXAPUState *d, bool gp, hwaddr addr, uint32_t val)
++{
++    XrDsp *s = gp ? g_gp : g_ep;
++    qemu_mutex_lock(&g_dsp_lock);
++    if (addr == NV_PAPU_GPRST)
++        rst_write(s, val);
++    else if (gp)
++        d->gp.regs[addr & 0xFFFF] = val;
++    else
++        d->ep.regs[addr & 0xFFFF] = val;
++    qemu_mutex_unlock(&g_dsp_lock);
++}
++
++uint64_t mcpx_apu_gp_ep_reg_read(MCPXAPUState *d, bool gp, hwaddr addr)
++{
++    return gp ? d->gp.regs[addr & 0xFFFF] : d->ep.regs[addr & 0xFFFF];
++}
++
++static void run_frame(XrDsp *s)
++{
++    s->interrupts |= XR_INTERRUPT_START_FRAME;
++    dsp56300_set_halt_requested(s->jit, false);
++    dsp56300_set_cycle_count(s->jit, 0);
++    /* Real hardware has a cycle budget per frame; a program that never
++     * halts is cut off instead of hanging the APU thread. */
++    for (int n = 0; n < 1000 && !dsp56300_halt_requested(s->jit); n++)
++        dsp56300_run(s->jit, 1000);
++}
++
++/* ---------- public API ---------- */
++
++bool mcpx_apu_gp_ep_enabled(void)
++{
++    return g_enabled > 0;
++}
++
++bool mcpx_apu_gp_ep_init(MCPXAPUState *d)
++{
++    const char *e = getenv("XBOXRECOMP_APU_DSP");
++    if (e && e[0] == '0') {
++        g_enabled = 0;
++        fprintf(stderr, "[APU-DSP] XBOXRECOMP_APU_DSP=0: GP/EP stand-in\n");
++        return false;
++    }
++    if (!d->ram_ptr) {
++        g_enabled = 0;
++        return false;
++    }
++    qemu_mutex_init(&g_dsp_lock);
++    g_gp = xr_dsp_create(d, true, d->ram_ptr + XR_APU_VA + 0x30000);
++    g_ep = xr_dsp_create(d, false, d->ram_ptr + XR_APU_VA + 0x50000);
++    g_enabled = g_gp && g_ep;
++#ifdef _WIN32
++    /* Trap the page holding each reset word; the rest of the window stays
++     * plain RAM shared with the JIT. */
++    for (int i = 0; g_enabled && i < 2; i++) {
++        XrDsp *s = i ? g_ep : g_gp;
++        DWORD old_protect;
++        if (!VirtualProtect(s->window + XR_RST_PAGE, 0x1000, PAGE_NOACCESS, &old_protect)) {
++            fprintf(stderr, "[APU-DSP] cannot trap the %s reset page (error %lu): stand-in\n",
++                    i ? "EP" : "GP", GetLastError());
++            g_enabled = 0;
++        }
++    }
++#endif
++    fprintf(stderr, "[APU-DSP] GP/EP on dsp56300 JIT, memory = MMIO windows at %p/%p: %s\n",
++            g_gp ? (void *)g_gp->window : NULL, g_ep ? (void *)g_ep->window : NULL,
++            g_enabled ? "running the title's DSP programs" : "create FAILED, stand-in");
++    return g_enabled > 0;
++}
++
++/* One VP frame (32 samples): the VP mix into the GP's mixbuf, the GP
++ * program, and every 8th frame the EP program, which writes the 256-sample
++ * stereo output into the monitor buffer through EP output FIFO 0. */
++void mcpx_apu_gp_ep_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
++{
++    static unsigned gp_frames, ep_frames, gp_halted, cycles_max, ep_halted, ep_cycles_max;
++    qemu_mutex_lock(&g_dsp_lock);
++
++    for (int b = 0; b < NUM_MIXBINS; b++) {
++        uint32_t *mix = g_gp->xram + 0xC00 + b * NUM_SAMPLES_PER_FRAME;
++        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
++            mix[i] = float_to_24b(mixbins[b][i]);
++    }
++
++    bool ep_on = running(g_ep);
++    if (running(g_gp)) {
++        run_frame(g_gp);
++        gp_frames++;
++        if (dsp56300_halt_requested(g_gp->jit)) gp_halted++;
++        uint32_t c = dsp56300_cycle_count(g_gp->jit);
++        if (c > cycles_max) cycles_max = c;
++        if (!ep_on) {
++            /* No EP program: the GP's front pair is the output. */
++            int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
++            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
++                d->monitor.frame_buf[off + i][0] = (int16_t)(g_gp->xram[0xC00 + i] >> 8);
++                d->monitor.frame_buf[off + i][1] = (int16_t)(g_gp->xram[0xC00 + 0x20 + i] >> 8);
++            }
++        }
++    }
++    if (ep_on && d->ep_frame_div % 8 == 0) {
++        run_frame(g_ep);
++        ep_frames++;
++        if (dsp56300_halt_requested(g_ep->jit)) ep_halted++;
++        else {
++            static unsigned stuck_logs;
++            if (stuck_logs++ < 1) {
++                Dsp56300State st;
++                dsp56300_get_state(g_ep->jit, &st);
++                /* A program that never halts in its budget (2026-10-19: the
++                 * AC3 encoder, loaded because XC_AUDIO asked for Dolby
++                 * Digital) shows up here with its PC and code. */
++                fprintf(stderr, "[APU-DSP] EP did not halt: pc=0x%04X interrupts=0x%X dma ctl=0x%X next=0x%X\n",
++                        st.pc, g_ep->interrupts, g_ep->dma_control, g_ep->dma_next_block);
++                for (uint32_t a = st.pc > 8 ? st.pc - 8 : 0; a < st.pc + 8; a++)
++                    fprintf(stderr, "[APU-DSP]   P:%04X %06X%s\n", a, g_ep->pram[a] & 0xFFFFFF,
++                            a == st.pc ? "  <-" : "");
++            }
++        }
++        uint32_t c = dsp56300_cycle_count(g_ep->jit);
++        if (c > ep_cycles_max) ep_cycles_max = c;
++    }
++    qemu_mutex_unlock(&g_dsp_lock);
++
++    static unsigned report;
++    if (++report >= 7500) {
++        fprintf(stderr, "[APU-DSP] ~5 s: GP %u frames (%u halted, max %u cycles), EP %u frames "
++                "(%u halted, max %u cycles), %u faults; scratch GP r/w %u/%u EP r/w %u/%u\n",
++                gp_frames, gp_halted, cycles_max, ep_frames, ep_halted, ep_cycles_max, g_dsp_faults,
++                g_scratch_calls[1][0], g_scratch_calls[1][1], g_scratch_calls[0][0], g_scratch_calls[0][1]);
++        memset(g_scratch_calls, 0, sizeof(g_scratch_calls));
++        ep_halted = ep_cycles_max = 0;
++        for (int g = 0; g < 2; g++)
++            for (int dr = 0; dr < 2; dr++)
++                for (int i = 0; i < 4; i++)
++                    if (g_fifo_calls[g][dr][i])
++                        fprintf(stderr, "[APU-DSP]   %s %s FIFO %d: %u transfers, last %u bytes\n",
++                                g ? "GP" : "EP", dr ? "out" : "in", i, g_fifo_calls[g][dr][i],
++                                (unsigned)g_fifo_len[g][dr][i]);
++        memset(g_fifo_calls, 0, sizeof(g_fifo_calls));
++        report = gp_frames = ep_frames = gp_halted = cycles_max = 0;
++    }
++}
+diff --git a/src/apu/apu_gp_ep.h b/src/apu/apu_gp_ep.h
+new file mode 100644
+index 0000000..c4bab53
+--- /dev/null
++++ b/src/apu/apu_gp_ep.h
+@@ -0,0 +1,17 @@
++/*
++ * MCPX APU GP/EP on the dsp56300 JIT library (apu_gp_ep.c). Built only when
++ * XBOXRECOMP_HAVE_DSP56300 is defined; otherwise apu_dsp.c's stand-in runs.
++ */
++#ifndef APU_GP_EP_H
++#define APU_GP_EP_H
++
++#include "apu_state.h"
++
++bool mcpx_apu_gp_ep_init(MCPXAPUState *d);
++bool mcpx_apu_gp_ep_enabled(void);
++/* Trapped reset page: addr is the offset inside the GP or EP window */
++void mcpx_apu_gp_ep_reg_write(MCPXAPUState *d, bool gp, hwaddr addr, uint32_t val);
++uint64_t mcpx_apu_gp_ep_reg_read(MCPXAPUState *d, bool gp, hwaddr addr);
++void mcpx_apu_gp_ep_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
++
++#endif
+diff --git a/src/apu/apu_mmio_hook.h b/src/apu/apu_mmio_hook.h
+index 5684cfc..3d5bf81 100644
+--- a/src/apu/apu_mmio_hook.h
++++ b/src/apu/apu_mmio_hook.h
+@@ -40,11 +40,16 @@
+  * xbox_memory_layout.c describes, along with AC97 (+0x400000), USB
+  * (+0x500000) and NIC (+0x700000).
+  *
+- * XBOX_APU_SIZE in xbox_memory_layout.c is the VirtualProtect side of this
+- * same number and must be kept equal to APU_MMIO_SIZE.
++ * XBOX_APU_SIZE in xbox_memory_layout.c is the VirtualProtect side of the
++ * register window; APU_MMIO_SIZE below also covers the GP/EP reset pages.
+  */
+ #define APU_MMIO_BASE  0xFE800000u
+-#define APU_MMIO_SIZE  0x00030000u
++/* Range the VEH dispatches on. Wider than the VirtualProtect'ed register
++ * window (XBOX_APU_SIZE, 0x30000): apu_gp_ep.c also traps the one page of
++ * the GP (+0x3F000) and EP (+0x5F000) windows that holds their reset
++ * words, and those faults must reach the hook too. Pages that are not
++ * protected never fault, so the wider range costs nothing. */
++#define APU_MMIO_SIZE  0x00060000u
+ 
+ /*
+  * The live APU instance. Defined in apu_mmio_hook.c and left NULL there;
+diff --git a/src/kernel/kernel_xbox.c b/src/kernel/kernel_xbox.c
+index 667659f..14c1d0a 100644
+--- a/src/kernel/kernel_xbox.c
++++ b/src/kernel/kernel_xbox.c
+@@ -108,7 +108,7 @@ NTSTATUS __stdcall xbox_XeUnloadSection(PXBE_SECTION_HEADER Section)
+  *   - Region: North America
+  *   - Video: NTSC, widescreen+HDTV enabled
+  *   - Language: English
+- *   - Audio: Stereo, Dolby Digital
++ *   - Audio: Stereo (no Dolby Digital)
+  *   - DVD Region: Region 1 (North America)
+  * ============================================================================ */
+ 
+@@ -141,9 +141,14 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
+         break;
+ 
+     case XC_AUDIO:
+-        /* Stereo + Dolby Digital enabled (0x00000001 = stereo, 0x00010000 = AC3) */
++        /* Stereo, no Dolby Digital: 0, as xemu's EEPROM and a console set to
++         * stereo. The low bits are the speaker mode (0 stereo, 1 mono,
++         * 2 surround) and 0x00010000 enables AC3. With AC3 on, DSOUND loads
++         * its Dolby Digital encoder into the EP, which emits an AC3 stream
++         * for a receiver instead of PCM: once the EP ran (apu_gp_ep.c) Gun
++         * Valkyrie's output was silent. */
+         if (ValueLength >= sizeof(ULONG)) {
+-            *(PULONG)Value = 0x00010001;
++            *(PULONG)Value = 0;
+             if (Type) *Type = 4; /* REG_DWORD */
+             if (ResultLength) *ResultLength = sizeof(ULONG);
+         }

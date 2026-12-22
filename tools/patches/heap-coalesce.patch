@@ -1,0 +1,200 @@
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1289,10 +1289,49 @@
+     xbox_worker_stack_free(upper - 1);
+ }
+ 
++/* Merge every run of free blocks that only free space separates. Entries are
++ * in address order and every byte below g_heap_next is either in an entry or
++ * an alignment gap the bump allocator skipped without recording (fixed below,
++ * but a gap can still sit between two free entries), so two consecutive free
++ * entries bound only free space. Release merges exactly-adjacent neighbours,
++ * not across such gaps. Gun Valkyrie at the end of a stage held four free
++ * blocks with 2 KB gaps between them (16 MB in all) while its 12.6 MB results
++ * load failed as out of memory and it retried forever, 4 KB smaller each time
++ * (frozen on the loading screen). Returns how many entries were merged. */
++static int heap_coalesce_all(void)
++{
++    int merged = 0, i = 0;
++    while (i + 1 < g_heap_block_count) {
++        if (g_heap_blocks[i].free && g_heap_blocks[i + 1].free &&
++            (uint64_t)g_heap_blocks[i].addr + g_heap_blocks[i].size <=
++                g_heap_blocks[i + 1].addr) {
++            g_heap_blocks[i].size = g_heap_blocks[i + 1].addr + g_heap_blocks[i + 1].size -
++                                    g_heap_blocks[i].addr;
++            memmove(&g_heap_blocks[i + 1], &g_heap_blocks[i + 2],
++                    (size_t)(g_heap_block_count - i - 2) * sizeof(g_heap_blocks[0]));
++            g_heap_block_count--;
++            merged++;
++            continue;
++        }
++        i++;
++    }
++    /* A free block that ends at the bump pointer goes back to it, so a large
++     * request can use that space and the untouched space above together. */
++    if (g_heap_block_count > 0 && g_heap_blocks[g_heap_block_count - 1].free &&
++        (uint64_t)g_heap_blocks[g_heap_block_count - 1].addr +
++            g_heap_blocks[g_heap_block_count - 1].size == g_heap_next) {
++        g_heap_next = g_heap_blocks[g_heap_block_count - 1].addr;
++        g_heap_block_count--;
++        merged++;
++    }
++    return merged;
++}
++
+ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
+ {
+     uint32_t result;
+     uint64_t aligned_next;
++    int coalesced = 0;
+ 
+     if (alignment < 4) alignment = 4;
+     if (alignment & (alignment - 1)) return 0;
+@@ -1310,6 +1349,7 @@
+      * 48 MB in 4,726 allocations, and its second D3D CreateDevice then failed
+      * with E_OUTOFMEMORY -- which the title reports by clearing
+      * global_d3d_device, so the rasterizer asserts and startup stops. */
++search_free:
+     for (int i = 0; i < g_heap_block_count; i++) {
+         uint64_t aligned, end;
+         uint32_t prefix, suffix;
+@@ -1372,6 +1412,14 @@
+         return result;
+     }
+ 
++    /* No single free block fits: merge adjacent free pieces and look again
++     * before growing the heap (see heap_coalesce_all). */
++    if (!coalesced) {
++        coalesced = 1;
++        if (heap_coalesce_all())
++            goto search_free;
++    }
++
+     /* Align the next pointer */
+     aligned_next = ((uint64_t)g_heap_next + alignment - 1) &
+                    ~((uint64_t)alignment - 1);
+@@ -1430,6 +1478,14 @@
+     }
+ 
+     result = (uint32_t)aligned_next;
++    /* Record the alignment gap as free so it can be merged and reused; left
++     * out of the table it split the free space around it for good. */
++    if (result > g_heap_next && g_heap_block_count + 1 < XBOX_HEAP_MAX_BLOCKS) {
++        g_heap_blocks[g_heap_block_count].addr = g_heap_next;
++        g_heap_blocks[g_heap_block_count].size = result - g_heap_next;
++        g_heap_blocks[g_heap_block_count].free = 1;
++        g_heap_block_count++;
++    }
+     g_heap_next = result + size;
+ 
+     /* Zero-fill the allocated block (Xbox memory is always zeroed) */
+--- /dev/null
++++ b/tools/recomp/test_runtime_heap_coalesce.py
+@@ -0,0 +1,107 @@
++"""Adjacent free heap blocks merge before a request is called out of memory.
++
++Gun Valkyrie froze on the loading screen after a stage: the guest heap held
++four address-adjacent free blocks (16 MB together) left by splits, the 12.6 MB
++results load fit none of them alone, and the title retried forever.
++heap_coalesce_all merges such runs and hands a trailing free block back to the
++bump pointer; xbox_HeapAlloc runs it once before growing the heap.
++"""
++import pathlib
++import re
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++
++
++class HeapCoalesceTest(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cc = shutil.which('cc')
++        if not cc:
++            raise unittest.SkipTest('C compiler required')
++        source = (ROOT / 'src/kernel/xbox_memory_layout.c').read_text()
++        match = re.search(r'static int heap_coalesce_all\(void\)\n\{.*?^\}', source, re.M | re.S)
++        if not match:
++            raise AssertionError('heap_coalesce_all not found')
++        cls.alloc_calls = 'goto search_free' in source and 'heap_coalesce_all())' in source
++        cls.tmp = tempfile.TemporaryDirectory()
++        cls.addClassCleanup(cls.tmp.cleanup)
++        path = pathlib.Path(cls.tmp.name)
++        harness = r'''
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++static uint32_t g_heap_next;
++static struct { uint32_t addr; uint32_t size; uint8_t free; } g_heap_blocks[64];
++static int g_heap_block_count;
++''' + match.group(0) + r'''
++int main(void) {
++    unsigned n, next, addr, size, fr;
++    while (scanf("%u %u", &n, &next) == 2) {
++        g_heap_block_count = (int)n; g_heap_next = next;
++        for (unsigned i = 0; i < n; i++) {
++            scanf("%u %u %u", &addr, &size, &fr);
++            g_heap_blocks[i].addr = addr; g_heap_blocks[i].size = size; g_heap_blocks[i].free = (uint8_t)fr;
++        }
++        int m = heap_coalesce_all();
++        printf("%d %u", m, g_heap_next);
++        for (int i = 0; i < g_heap_block_count; i++)
++            printf(" %u:%u:%u", g_heap_blocks[i].addr, g_heap_blocks[i].size, g_heap_blocks[i].free);
++        printf("\n");
++    }
++    return 0;
++}
++'''
++        (path / 'heap.c').write_text(harness)
++        cls.binary = path / 'heap'
++        subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-result',
++                        str(path / 'heap.c'), '-o', str(cls.binary)], check=True)
++
++    def run_case(self, blocks, next_):
++        text = f'{len(blocks)} {next_}\n' + ''.join(f'{a} {s} {f}\n' for a, s, f in blocks)
++        out = subprocess.run([str(self.binary)], input=text, text=True, check=True,
++                             capture_output=True).stdout.split()
++        merged, nxt = int(out[0]), int(out[1])
++        return merged, nxt, [tuple(int(x) for x in b.split(':')) for b in out[2:]]
++
++    def test_alloc_coalesces_before_growing(self):
++        self.assertTrue(self.alloc_calls)
++
++    def test_stage_end_layout_merges_into_one_16mb_block(self):
++        # The frozen session's heap around the failed 12.6 MB request.
++        # Real numbers from the frozen game: 2 KB gaps after each free block.
++        blocks = [(0x1775000, 2097152, 0), (0x1975000, 2048, 1), (0x1976000, 2099200, 1),
++                  (0x1B77000, 9988096, 1), (0x24FE000, 3944448, 1), (0x28C1000, 4194304, 0)]
++        merged, nxt, out = self.run_case(blocks, 0x3000000)
++        self.assertEqual(merged, 3)
++        self.assertEqual(out[1], (0x1975000, 0x28C1000 - 0x1975000, 1))
++        self.assertGreaterEqual(out[1][1], 12593152)
++        self.assertEqual(len(out), 3)
++
++    def test_used_blocks_are_never_merged(self):
++        blocks = [(0x1000, 0x100, 1), (0x1100, 0x100, 0), (0x1200, 0x100, 1),
++                  (0x1300, 0x100, 0)]
++        merged, nxt, out = self.run_case(blocks, 0x9000)
++        self.assertEqual(merged, 0)
++        self.assertEqual(out, blocks)
++
++    def test_free_blocks_merge_across_an_unrecorded_gap(self):
++        blocks = [(0x1000, 0x100, 0), (0x1100, 0x80, 1), (0x1200, 0x100, 1),
++                  (0x1300, 0x100, 0)]   # 0x1180..0x1200: alignment gap
++        merged, nxt, out = self.run_case(blocks, 0x9000)
++        self.assertEqual(merged, 1)
++        self.assertEqual(out[1], (0x1100, 0x200, 1))
++
++    def test_trailing_free_block_returns_to_bump_pointer(self):
++        blocks = [(0x1000, 0x100, 0), (0x1100, 0x100, 1), (0x1200, 0x300, 1)]
++        merged, nxt, out = self.run_case(blocks, 0x1500)
++        self.assertEqual(nxt, 0x1100)
++        self.assertEqual(out, [(0x1000, 0x100, 0)])
++        self.assertEqual(merged, 2)
++
++
++if __name__ == '__main__':
++    unittest.main()

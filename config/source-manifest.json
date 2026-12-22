@@ -1,0 +1,160 @@
+{
+  "schema": "gun-valkyrie-source-manifest/1",
+  "phase": 1,
+  "source_media": {
+    "path": "/mnt/tank-1/roms/xbox/ISO/Gun Valkyrie.iso",
+    "size_bytes": 738721792,
+    "sha256": "d0a60de737670d9de9466ba5bc0abaa8ed1fe387c0f20c7e6a4c09b6fbf48b6c"
+  },
+  "executable": {
+    "path": "game_files/default.xbe",
+    "disc_name": "default.xbe",
+    "size_bytes": 2269184,
+    "sha256": "b76dd45396a791d1d76c12cc557557dc83c130f487bc678cc9352d1f05ed0ef0",
+    "title": "GUNVALKYRIE",
+    "title_id": "0x5345000B",
+    "type": "retail",
+    "xdk_version": 4134,
+    "base_address": "0x00010000",
+    "image_size": 2649888,
+    "entry_point": "0x0013BF0A",
+    "kernel_thunk_addr": "0x001B4BA0"
+  },
+  "toolchain": {
+    "path": "toolchains/xboxrecomp",
+    "source_path": "../xboxrecomp-fork",
+    "source_commit": "19a645b678b4960c0742fe94332a90d474fc3e52",
+    "branch": "gun-valkyrie-phase1",
+    "local_patches": [
+      {
+        "path": "tools/patches/lock-xadd.patch",
+        "sha256": "c73b0e36ba58b6aec89c732da747d6cddf0c1337e9e4656aeb44d5cfc5ac581b",
+        "reason": "Phase 2: preserve locked exchange-add and zero flags so shared-object releases do not double-free startup heap blocks. Isolated only; shared-title regression gates pending."
+      },
+      {
+        "path": "tools/patches/vm-free.patch",
+        "sha256": "a4a3a5651f50fa89855aff066a8479d99a20b1389fbca25a62bb07c9c4f0524d",
+        "reason": "Phase 2: release tracked guest VM allocations through 32-bit slots; split aligned free blocks and coalesce them without stranding transient asset space. Isolated only; unsupported decommit and cross-title regression gates remain explicit."
+      },
+      {
+        "path": "tools/patches/guest-events.patch",
+        "sha256": "3394a8d9fc871edadbb429b27c5e023dbde8938560283247c3c08b9f3f631b05",
+        "reason": "Guest KEVENT pointer semantics for KeSetEvent/KeWaitForSingleObject: raw header signal state, manual/auto-reset, real waits/timeouts and APC completion; native NT HANDLE APIs unchanged. Includes opt-in wait/set diagnostics and compiled production-helper regressions. Isolated; control-title gates pending. (2026-10-16) KeSetGuestEvent counts sets per notification event and a waiter also returns once the count moves past its entry value: a waiter that had not polled yet missed a set another thread cleared first (D3D BlockUntilVerticalBlank, shared by Gun Valkyrie's two CRI vblank threads: ADX decode ran 30-57/s, music flapped)."
+      },
+      {
+        "path": "tools/patches/nv2a-rendering.patch",
+        "sha256": "17c767957cf4502346627da7140e0a8d3a42742ec9c6b7f94ab99fcbdad46b8c",
+        "reason": "Rendering (2026-10-15): (1) NV097 NO_OPERATION with a parameter raises the PGRAPH notify interrupt and stalls the pusher until acknowledged (nv2a half of fork be42873; kernel half covered by guest-events.patch) -- without it XDK D3D's fence wait sub_0019DEA0 on device+0x2440 never wakes and the intro froze; (2) fork 25aa446 clear-value mirroring; (3) swizzled A1R5G5B5/X1R5G5B5/A4R4G4B4/R5G6B5/X8R8G8B8 texture decode (logos/backgrounds drew black); (4) XBOXRECOMP_SURFTRACE_SPAN/_FLIP live traces with FLIP markers; (5) immediate-mode vertices (SET_VERTEX_DATA*/SET_VERTEX3F/4F position writes inside BEGIN/END emit a vertex, xemu inline buffer); (6) fixed-function lighting ported from xemu vsh-ff.c + pgraph.c light methods (ltctxa/ltctxb/ltc1 banks at VS register b3, specular power reconstruction); fixes chrome-white models, flat unlit terrain, white title letters. Commit-by-commit history on toolkit branch gv-local. Isolated; control-title gates pending. (7) XBOXRECOMP_PRESENT_INTERVAL (Gun Valkyrie sets 0): a vsync Present on the PFIFO puller timed out at 1 s per frame whenever the compositor hid the window; XBOXRECOMP_PGRAPH_PROFILE also reports present time. (8) Fog: an infinite fog distance or NaN factor gives xemu's per-mode result (1 for linear/exp, 0 for exp-abs/exp2) instead of saturating to 0; Gun Valkyrie's full-screen composite program writes oFog = 1/v0.w with w = 0, which fogged every 512x384 scene to black (demo 1). XBOXRECOMP_DBG_FOGF<0 paints fog distance/sign/NaN as vertex colour; surface traces print fixed-function fog plane, modelview rows and the first vertex's fog distance."
+      },
+      {
+        "path": "tools/patches/kernel-mm-system-memory.patch",
+        "sha256": "39bb05bfe9201815bfeab1944c9cd9c3370149796f2498b695f421e75d3839c8",
+        "reason": "Kernel: bridge MmAllocateSystemMemory (167) and MmFreeSystemMemory (172). Unbridged they returned NULL/0, so XAPI CopyFile (sub_0013A486) failed every d:->z: cache copy and the attract demo crashed after spr_load_nomal.spr (Resume95). Applies on top of guest-events.patch/vm-free.patch."
+      },
+      {
+        "path": "tools/patches/recomp-frame-fxam.patch",
+        "sha256": "2c9bf1c3cfd047ef3caad7c11a097e22dea377af0786897fb4ebd4e2ae1ddc32",
+        "reason": "Lifter: fork commits 7602903 (fpo_leaf functions inherit ebp from g_ebp, not g_seh_ebp), daa4900 (SEH helpers keep g_seh_ebp; publish ebp before every call) and d2a9934 (implement fxam for fnstsw; the CRT math dispatchers picked handlers for the wrong operand class). Same stale-frame + fxam combination that made Burnout's cars vanish; suspected cause of Gun Valkyrie's missing attract-demo terrain. Applies on top of lock-xadd.patch."
+      },
+      {
+        "path": "tools/patches/recomp-packed-sse-unary.patch",
+        "sha256": "213306c5bba9315cff16113d9b6ed0796065ba83b7e2ee8885f34702be7dcadd",
+        "reason": "Lifter + runtime: SQRTPS/RSQRTPS/RCPPS compute all four lanes (new XMM_SQRT/XMM_RSQRT/XMM_RCP helpers) instead of the low lane only. Lanes 1-3 kept the squared length, so every rsqrtps normalise scaled y and z by |v|^2: Gun Valkyrie's collision probe (sub_0014C070 -> sub_0002C700) came out ~26000 units long, the push-out launched player and camera ~24000-184000 units off the map, and sub_0011EF40 culled all terrain. Found by xemu differential capture (Resume102-103). Adds tools/recomp/test_packed_unary_sse.py. Applies on top of recomp-frame-fxam.patch."
+      },
+      {
+        "path": "tools/patches/apu-gp-loader-ack.patch",
+        "sha256": "6482757aec76ee099f7e0dca599cb7967ce16a9e09bdd4c7a3f4637b7e257fe5",
+        "reason": "Sound (2026-10-16): acknowledge the DSOUND effects-image loader's command word in GP scratch +0x810 (no GP DSP program runs to clear it), so DownloadEffectsImage returns and the sound manager's setup job finishes; the 'Now loading' freeze. Isolated; control-title gates pending. (2026-10-17) With the GP stubbed, front bins 0/1 were the whole output and every voice routed elsewhere was dropped: Gun Valkyrie's 3D voices (footsteps, jetpack, enemies) mix into the crosstalk bins 6-9. Centre (0.707), back and crosstalk bins now fold into stereo; reverb/crosstalk effects still do not run. XBOXRECOMP_APU_DOWNMIX=0 restores front-only. (2026-10-19) GP levels measured in xemu with the real GP program: front bins +2.6 dB (unity plus the -6 dB back copy folded at 0.707), crosstalk/3D bins +1 dB; the GP does not undo submix headroom. XBOXRECOMP_APU_GP_LEVELS=0 for unity. (2026-10-19, saved 2026-12-14) With the dsp56300 library built in (apu-gp-ep-dsp56300.patch), init and the per-frame call hand the GP/EP to apu_gp_ep.c; this stand-in remains for XBOXRECOMP_APU_DSP=0 or a build without XBOXRECOMP_DSP56300_DIR."
+      },
+      {
+        "path": "tools/patches/apu-audio-queue.patch",
+        "sha256": "16b7a8b633b1309d36e550cca10289f8c8c52da46aad8981243a559573879b40",
+        "reason": "APU (2026-10-16): with XAudio2 running, the frame thread paces by queue fill (produce while fewer than XBOXRECOMP_AUDIO_QUEUE cycles, default 8 x 5.3 ms, are queued; 50 ms bound) as xemu paces by its FIFO. The wall-clock throttle dropped its debt on every late cycle and the queue sat at 1-4 buffers. xa2_queued() added. apu_vp.c: ADPCM block meter (bad headers logged). Isolated; control-title gates pending. (2026-10-19) XBOXRECOMP_APU_ROUTE_LOG=1 prints each voice start with its 8 sends (bin:gain dB), for per-sound level comparison with xemu's matching XEMU_XR_ROUTE_LOG. (2026-10-19, saved 2026-12-14) XBOXRECOMP_APU_3D_TRACE=1: every 0.1 s one [APU3D] line per active 3D-list voice with its sends, HRTF target and pitch."
+      },
+      {
+        "path": "tools/patches/kernel-apc-nv2a-irq.patch",
+        "sha256": "6ff5daed4a2dbf928eb58723f92bd14fd8c0945048de9c49fe27a7da16fdb826",
+        "reason": "Kernel (2026-10-16): file-I/O completion APCs are queued and delivered at the issuing thread's next alertable wait (STATUS_USER_APC) as on NT, instead of inline, so CRI ADX's driver sees busy=1 after ReadFileEx; bridge NtWaitForMultipleObjectsEx (ordinal 235, 6 args); restore the caller's esp after an APC instead of leaving it 12 bytes high; run the NV2A ISR as soon as the GPU asserts its line (nv2a_set_irq_callback, 60 Hz poll kept as timeout; XBOXRECOMP_NV2A_IRQ_POLL=1 restores polling) -- each NO_OPERATION notify used to stall the pusher up to a vblank (PFIFO thread 93% stalled; gameplay 12-20 -> 30-60 fps). Opt-in diagnostics XBOXRECOMP_TRACE_SUSPEND, XBOXRECOMP_KWATCH, XBOXRECOMP_VM_TRACE. Isolated; control-title gates pending. (2026-10-17) The APU ISR is recognised by bus IRQ 5 (APU_BUS_IRQ) as well as Breakdown's routine address: other titles' DSOUND ISRs (Gun Valkyrie sub_001933E1) were left on the 60 Hz poll without line gating, so each SE2FE_IDLE_VOICE trap waited up to 16 ms with the VP stopped and DSOUND's voice-stop spin (sub_00193DEE) holding the game thread: flapping audio, combat hitches and freezes."
+      },
+      {
+        "path": "tools/patches/contig-allocator.patch",
+        "sha256": "23e964652ad0d7577bd1c7fb2c384326fa9d599caca23396d23d0241c93149a7",
+        "reason": "Memory (2026-10-16): contiguous window allocator keeps an address-ordered table covering every byte, splits reused free blocks, merges both neighbours and returns bottom free space to the bump pointer; allocations are whole pages. The old table handed out whole free blocks and merged only some neighbours: after five stage loads 63 MB was fragmented to 48 KB free, stage 3's second load failed, null stage-object vtable calls followed, then a crash (r79). test_runtime_contig_reuse.py fails without it. Isolated; control-title gates pending."
+      },
+      {
+        "path": "tools/patches/nv2a-irq-and-vertex-perf.patch",
+        "sha256": "5278eda7cea99f85e6378ce897bff0585deb24b4e18f5d76bffd035bd88acb27",
+        "reason": "NV2A (2026-10-16): nv2a_update_irq notifies a registered callback when the interrupt line asserts (kernel half in kernel-apc-nv2a-irq.patch); four-lane texture content hash; fixed-size copies in nv2a_vtx_gather. FLIP_STALL waits for vblank only when none has passed since the previous flip (caps at the display rate without rounding a slow frame up to two refreshes; XBOXRECOMP_FLIP_VBLANK=0 disables). Async PFIFO acknowledges PUTs per pass and wakes a throttled writer by event. Vertex conversion runs one input slot at a time in 16 KB cached blocks, splits draws of 512+ vertices across helper threads (XBOXRECOMP_VTX_THREADS, default 3), writes straight into the DrawPrimitiveUP ring buffer (d3d8_up_ring_map/d3d8_draw_up_ring; XBOXRECOMP_VTX_RING=0 disables), and passes inputs absent from the stream once per draw as per-instance data in vertex buffer slot 1 (d3d8_vsh layouts keyed by constant mask; XBOXRECOMP_VTX_CONST=0 disables). Diagnostics: XBOXRECOMP_FPS_LOG=1, XBOXRECOMP_VTX_CHECK=1, worker idle split in the PFIFO watchdog line. Isolated; control-title gates pending. (2026-12-15) XBOXRECOMP_RENDER_SCALE may be fractional (1-6; 1.5 = 720 lines, 2.25 = 1080, 4.5 = 2160, set by Gun Valkyrie's Mods > Enhancements > Resolution): every D3D11 size goes through d3d8_ScaleDim (rounded), so a surface, its views, copies, viewport, scissor, swap chain and depth buffer agree; view copies are clipped to the source texture. Live changes: d3d8_RequestRenderScale (any thread) is applied at the next frame's first surface bind (bind_targets -> rescale_surfaces: every surface and view dropped and re-created on demand; d3d8_ApplyRenderScale resizes the swap chain and its depth buffer, falling back to the old scale if ResizeBuffers fails)."
+      },
+      {
+        "path": "tools/patches/lifter-incdec-fcmov.patch",
+        "sha256": "24cebed0d2fa8eaba86bfbab21b838b92e60c80c8ab00a1a62f94bfe4f8046f3",
+        "reason": "Lifter (2026-10-16): (1) inc/dec snapshot their result flags into _fa/_fas at operand width, so a later jcc reads dec's ZF/SF even if the register is reloaded in between (CRI ADX decoder sub_0014AED0's loop never ended and wrote PCM through the heap); translator declares the flag temporaries when inc/dec is the only setter. (2) FCMOVcc lifted from the tracked flags (was a comment: x87 max sub_0014B840 / min sub_0014B860 returned their second argument; player acceleration in the attract demo was ~5x too small and she never jumped). Executable tests test_lifter_incdec_flags.py and test_lifter_fcmov.py fail without it. Isolated; Breakdown/Burnout regression gates and operator approval pending for the shared fork."
+      },
+      {
+        "path": "tools/patches/apu-gp-ep-dsp56300.patch",
+        "sha256": "89b143995dd26dca8ddfa249388258ba15a30127b8c6a96af9a8ffafe11448e9",
+        "reason": "APU (2026-10-19, saved 2026-12-14): the title's own GP (effects: I3DL2 reverb, crosstalk, front/back copy) and EP (output) DSP programs run on Matt Borgerson's dsp56300 JIT library, ported from xemu hw/xbox/mcpx/apu/dsp (apu_gp_ep.c, LGPL). The GP/EP windows stay plain RAM that the JIT's X/Y/P memories point into; only the reset-word page of each is trapped (APU_MMIO_SIZE 0x60000). Built only when XBOXRECOMP_DSP56300_DIR names an extracted package (see dsp56300 below); XBOXRECOMP_APU_DSP=0 falls back to the passthrough stand-in. kernel_xbox.c: XC_AUDIO now 0 (stereo, no AC3) as in xemu's EEPROM: with AC3 on, DSOUND loads its Dolby Digital encoder into the EP and the output was silent. build-win-debug (r185-r191) is built with it. Isolated; control-title gates pending."
+      },
+      {
+        "path": "tools/patches/frame-divider.patch",
+        "sha256": "7af0c8aba199d7502679ff0e45390c6b9d08163e948fd7a05fac693c968b4c94",
+        "reason": "Display (2026-12-14): nv2a_set_frame_divider(2) shows every other frame, a 30 fps mode for a title that runs its logic at 60 (Gun Valkyrie's movement divides per-second speeds by a hard-coded 60.0). Every FLIP_STALL still waits for its vblank, so game speed is untouched; a frame that is not shown skips its draws (submit_vertices returns at once) and its present (d3d8_PresentFrame returns after the vblank wait and the message pump, through nv2a_frame_divider_step(), called once per flip after the draws are flushed). Clears and state still run. Placed only in code no other patch touches (end of nv2a_core.c, the pre-patch message pump in d3d8_PresentFrame, submit_vertices' first line), so every patch still reverse-applies on its own. Isolated; control-title gates pending."
+      },
+      {
+        "path": "tools/patches/lifter-comiss-signed-cc.patch",
+        "sha256": "3d63c16bf8f086938ae15bcf10a672ac8149951d6f3f5a7e674519b7287071f2",
+        "reason": "Lifter (2026-12-15): comiss/ucomiss followed by a signed condition (g, ge, l, le, s, o) had no condition and fell back to the unset _flags, so a cmovg after comiss never moved. comiss clears OF/SF, so jg = ordered and unequal, jle = equal or unordered, jge/jns/jno always, jl/js/jo never. Gun Valkyrie's floor and ceil (sub_0011D390/sub_0011D3B0: cvttss2si, cvtsi2ss, comiss, cmovg) truncated instead; the stage collision grid built with them (sub_0007C300) came out up to a cell short on each side (Civilian Base: z ended at 2500, the platform runs to ~2530), the ground query (sub_0007C5E0) found nothing past it, and sub_00020CC0's 60-tick no-ground timer put the player back at the stage start (r245/r249, teleport sensor; the original x86 query run natively on the snapshot agreed, so the bad input was the grid bounds). Executable test test_lifter_comiss_cmov.py fails without it. Isolated; Breakdown/Burnout regression gates and operator approval pending for the shared fork."
+      },
+      {
+        "path": "tools/patches/lifter-fallthrough-ebp.patch",
+        "sha256": "e64abb817aa210cf0fde760f8ea039100caa7f9287ced8373f5a9fe1eb01ee07",
+        "reason": "Translator (2026-12-15): a function that runs off its end into the next one (the explicit fall-through tail call) published ebp in g_seh_ebp only, while the next, frameless function starts with ebp = g_ebp, so it got the last frame anyone published. Tail jumps already publish both (fork 7602903). Gun Valkyrie's software skinning sub_0015FF40 loads the bone palette into ebp and falls into its loop sub_0015FF58, which read the palette from the stack: the skinned bodies of the character-select models (the one type-2 piece of each, drawn by sub_001296C0/sub_00129BA0) came out NaN (Kelly) or all zero (Saburouta), so hips, thighs and suit were missing. Changes all 2557 fall-through lines in Gun Valkyrie's lift; only those after an ebp write behave differently. Executable test test_lifter_fallthrough_ebp.py fails without it. Isolated; Breakdown/Burnout regression gates and operator approval pending for the shared fork."
+      },
+      {
+        "path": "tools/patches/lifter-flags-across-split.patch",
+        "sha256": "f177b06de31493c272fb7c66a35eccbac21008ce90a7bc721462f18c3b236eca",
+        "reason": "Lifter/translator (2026-12-16): the analysis splits a routine wherever another function jumps into its middle, and the half after the split can open with a jcc on flags the first half set (test eax,eax / split / je). Every function began with _flags = 0, so that jcc was never taken: 32 such entries in Gun Valkyrie (build/phase2/charsel/flags_sites.txt; 2 more are loop in data decoded as code). Control leaving for a function whose first branch reads incoming flags (fall-through, tail jmp, conditional tail) now records the last cmp/test in per-thread g_lf_* (recomp_types.h, xbox_memory_layout.c); the entry jcc reads it, and an unknown record keeps the old not-taken behaviour. Investigated for enemies that stay after death with their sounds still playing, the jetpack sound left behind, and missing clothing in the opening cutscene (operator, test PC, 2026-12-16). Test test_lifter_flags_across_split fails without it (1 != 2 in all four cases)."
+      },
+      {
+        "path": "tools/patches/kernel-tick-thread.patch",
+        "sha256": "f1a5a570ebc1aa8c211e6c9668287d4a6ab2ae0dc6011f6eb59eda7d267db75d",
+        "reason": "Kernel (2026-12-16, port of the tick part of fork 4e90527): KeTickCount (data export 156) was advanced only by the NV2A ack thread, which xbox_Nv2aEnableTrapping/xbox_ApuEnableTrapping stop early in boot, so the guest clock froze for the whole run. Gun Valkyrie's clock sub_001397B3 reads it, and its sound engine fades a stopped sound against it (sub_0010C4C0 -> sub_0010E1A0), so no fade ever finished: each jetpack burst left a looping sound playing for good (10 bursts: 13-18 voices -> 23-37, never back), and dead enemies' sounds lingered (operator, test PC 2026-12-16). Now tick_thread writes it every 1 ms for the whole run. XBOXRECOMP_FROZEN_TICK=1 restores the old frozen clock for A/B. With it: fades run to 0, instances are freed, and voices return to 10-16 after 10 bursts."
+      },
+      {
+        "path": "tools/patches/apu-voice-event-hooks.patch",
+        "sha256": "fc759cecd8d519a4ba347db8b992710f03f5bb093e2837a8d2ccb8494b95c260",
+        "reason": "APU (2026-12-16, diagnostics only): g_apu_voice_event_hook also reports N (voice on), R (release) and P/U (pause/unpause) as the guest asks, besides O (off) and T (idle notify). Used by GV_VOICELOG (src/mods/gv_sensor.c) to tell a sound the game never stopped from one the APU failed to end. NULL hook in normal runs: no behaviour change."
+      },
+      {
+        "path": "tools/patches/rep-movs-overlap.patch",
+        "sha256": "a431e9611c7ae73034d48583f05c5b8ae6246ad824a13f664e4ba79636014fb1",
+        "reason": "Lifter (2026-12-16): forward rep movsb/movsw/movsd went to C memcpy, undefined for overlapping buffers. x86 copies upward element by element, so a table shifting down over itself is defined. The native Windows CRT memcpy broke Gun Valkyrie's entity-id table remove (0x44B93): a duplicated entry and a live enemy missing, so enemies stayed drawn after leaving lock-on and the minimap, plus null lookups (0xF91C7) and lingering sounds, on Windows only. Wine's memcpy acts like memmove and hid it. Now recomp_rep_movs_fwd: memmove unless the destination starts inside the source, which is copied element by element. Test: test_rep_movs_overlap."
+      },
+      {
+        "path": "tools/patches/heap-coalesce.patch",
+        "sha256": "c195e1c50537f4c002559bda513872fa3fa8063bf0cd21032e000b860b43e38e",
+        "reason": "Guest heap (2026-12-16): the bump allocator skipped alignment gaps without recording them, and release merged only exactly-adjacent free neighbours, so free space split into pieces that never merged. Gun Valkyrie froze on the loading screen after a stage: four free blocks with 2 KB gaps between them (16 MB in all), its 12.6 MB results load called out of memory and retried forever. Now the gaps are recorded as free, and before calling a request out of memory xbox_HeapAlloc merges free blocks separated only by free space, returns a trailing free block to the bump pointer and searches again. Test: test_runtime_heap_coalesce."
+      },
+      {
+        "path": "tools/patches/nv2a-cull-face.patch",
+        "sha256": "1c7b564a3ee62359db5c7c58bb71a8e73a38dbedbd82bbe45c05ae873489cb3e",
+        "reason": "NV2A (2026-12-20): the D3D11 translator never culled. It set D3DCULL_NONE for every draw and ignored NV097_SET_CULL_FACE (0x39C) and NV097_SET_FRONT_FACE (0x3A0), on the assumption that a back face is only overdraw. Gun Valkyrie culls every draw (enabled, BACK, front CW), and its New Game opening puts the camera behind a wall of Kelly's room for two close-ups; the back of that wall covered the screen (plain dark brown, about 5 s, twice). Now the cull state is recorded and mapped to D3DRS_CULLMODE with NV2A's CW/CCW read as the winding seen on screen (front CW + cull BACK = D3DCULL_CCW); cull FRONT_AND_BACK draws no triangles. XBOXRECOMP_DBG_NOCULL=1 (environment or the live switch file) turns culling off for A/B. Checked on the laptop: opening close-ups show Kelly, menus, 2D overlays, cutscenes and Valley 1 gameplay unchanged otherwise."
+      }
+    ]
+  },
+  "disassembler": {
+    "path": "toolchains/upstream-disasm",
+    "source": "sp00nznet/xboxrecomp",
+    "commit": "193e2995ffaec871bb3be43a43bd66aa5fccfeb1",
+    "reason": "Identical XBE input; bounded tail-jump aliases. Use only for discovery output with the isolated fork translator."
+  },
+  "phase0_report": "research/phase0/phase0-findings.md",
+  "dsp56300": {
+    "path": "toolchains/dsp56300/dsp56300-0.1.3-x86_64-pc-windows-gnu.tar.gz",
+    "source": "github.com/mborgerson/dsp56300 release 0.1.3 (MIT), prebuilt x86_64-pc-windows-gnu",
+    "size_bytes": 12263358,
+    "sha256": "ff031c6daf89f4c2c78a5943920bf483b044e8ec805feaf1efe32c80f991b09c",
+    "cmake": "-DXBOXRECOMP_DSP56300_DIR=<project>/toolchains/dsp56300/dsp56300-0.1.3-x86_64-pc-windows-gnu (extracted)"
+  }
+}

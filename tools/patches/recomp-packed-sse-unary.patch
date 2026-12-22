@@ -1,0 +1,157 @@
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -2343,26 +2343,21 @@
+                 return [_sse_write(ops[0], f"1.0f / {_sse_read(ops[1])}") + " /* rcpss */"]
+ 
+         # ── Packed sqrt / reciprocal / rsqrt ──
+-        # The SSE model here tracks only the low lane as a single float, so
+-        # these compute the low lane like their scalar ...ss forms rather than
+-        # all four. That is the same low-lane approximation the packed
+-        # arithmetic ops (addps/mulps) already use -- but computing the low lane
+-        # is strictly better than the TODO no-op these used to hit, which left
+-        # the destination stale and fed garbage into vector normalisation.
+-        # rsqrtps/sqrtps are the workhorse of 3D vector normalize; Wreckless
+-        # uses them heavily, Burnout 3 did not, which is why this surfaced now.
+-        if m == "sqrtps":
++        # All four lanes. These used to compute only the low lane, leaving
++        # lanes 1-3 holding the squared length: every rsqrtps normalise then
++        # scaled y and z by |v|^2 instead of 1/|v|. Gun Valkyrie's collision
++        # probe (sub_0014C070) came out ~26000 units long and launched the
++        # player and camera far above the terrain, which culling then hid.
++        if m in ("sqrtps", "rsqrtps", "rcpps"):
++            helper = {"sqrtps": "XMM_SQRT", "rsqrtps": "XMM_RSQRT",
++                      "rcpps": "XMM_RCP"}[m]
+             if nops >= 2:
+-                return [_sse_write(ops[0], f"sqrtf({_sse_read(ops[1])})")
+-                        + " /* sqrtps (low lane; 4-lane model TODO) */"]
+-        if m == "rsqrtps":
+-            if nops >= 2:
+-                return [_sse_write(ops[0], f"1.0f / sqrtf({_sse_read(ops[1])})")
+-                        + " /* rsqrtps (low lane; 4-lane model TODO) */"]
+-        if m == "rcpps":
+-            if nops >= 2:
+-                return [_sse_write(ops[0], f"1.0f / {_sse_read(ops[1])}")
+-                        + " /* rcpps (low lane; 4-lane model TODO) */"]
++                src = _packed_read(ops[1])
++                if src is not None:
++                    written = _packed_write(ops[0], f"{helper}({src})")
++                    if written is not None:
++                        return [written + f" /* {m} */"]
++            return [f"/* {m} {insn.op_str} */"]
+ 
+         # ── Packed comparison ──
+         if m in ("cmpneqps", "cmpeqps", "cmpltps", "cmpleps"):
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -450,6 +450,20 @@
+ RECOMP_XMM_LANEWISE(XMM_MIN, (a.f[i] < b.f[i]) ? a.f[i] : b.f[i])
+ RECOMP_XMM_LANEWISE(XMM_MAX, (a.f[i] > b.f[i]) ? a.f[i] : b.f[i])
+ 
++/* SQRTPS/RSQRTPS/RCPPS work on all four lanes. RSQRTPS and RCPPS are ~12-bit
++ * approximations on hardware; the exact value is the same choice the scalar
++ * RSQRTSS/RCPSS lifts make. */
++#define RECOMP_XMM_UNARY(name, expr)                                      \
++    static inline RecompXmm name(RecompXmm a) {                           \
++        RecompXmm r; int i;                                               \
++        for (i = 0; i < 4; ++i) r.f[i] = (expr);                          \
++        return r;                                                         \
++    }
++
++RECOMP_XMM_UNARY(XMM_SQRT,  sqrtf(a.f[i]))
++RECOMP_XMM_UNARY(XMM_RSQRT, 1.0f / sqrtf(a.f[i]))
++RECOMP_XMM_UNARY(XMM_RCP,   1.0f / a.f[i])
++
+ #define RECOMP_XMM_BITWISE(name, expr)                                    \
+     static inline RecompXmm name(RecompXmm a, RecompXmm b) {              \
+         RecompXmm r; int i;                                               \
+--- /dev/null
++++ b/tools/recomp/test_packed_unary_sse.py
+@@ -0,0 +1,88 @@
++"""Execute lifted SQRTPS/RSQRTPS/RCPPS bytes and check all four lanes.
++
++These used to compute only the low lane. Lanes 1-3 kept the squared length,
++so every rsqrtps vector normalise scaled y and z by |v|^2 instead of 1/|v|.
++Gun Valkyrie's collision probe (sub_0014C070) came out ~26000 units long and
++launched the player and camera far above the terrain.
++"""
++import pathlib
++import shutil
++import struct
++import subprocess
++import tempfile
++import unittest
++
++from . import config
++from .translator import FunctionTranslator
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++BASE = 0x10000
++CELL = 0x100
++
++
++def _translate(code):
++    config._install(
++        [config.Section(".text", BASE, len(code), 0, len(code), True)],
++        entry_point=BASE, kernel_thunk_addr=BASE, origin="packed-unary-test")
++    db = {BASE: {"start": f"0x{BASE:08X}", "end": BASE + len(code),
++                 "_addr": BASE, "size": len(code)}}
++    return FunctionTranslator(code, db).translate_function(BASE, db[BASE])
++
++
++def _run(code, lanes):
++    cc = shutil.which("cc")
++    if not cc:
++        raise unittest.SkipTest("C compiler required")
++    words = ", ".join(str(w) for w in struct.unpack("<4I", struct.pack("<4f", *lanes)))
++    source = (
++        '#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n'
++        '#include <stdio.h>\n'
++        'RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;\n'
++        'RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;\n'
++        'RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;\n'
++        'RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;\n'
++        'ptrdiff_t g_xbox_mem_offset;\n'
++        'static uint32_t memory[1024];\n'
++        + _translate(code) +
++        '\nint main(void) {\n'
++        f' static const uint32_t in[4] = {{{words}}};\n'
++        ' int i;\n'
++        ' g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)memory;\n'
++        ' for (i = 0; i < 4; ++i) MEM32(0x100 + 4 * i) = in[i];\n'
++        ' g_ecx = 0x100; g_esp = 0x800;\n'
++        ' sub_00010000();\n'
++        ' for (i = 0; i < 12; ++i) printf("%.9g\\n", MEMF(0x110 + 4 * i));\n'
++        ' return 0;\n}\n')
++    with tempfile.TemporaryDirectory() as tmp:
++        src = pathlib.Path(tmp) / "packed_unary.c"
++        exe = pathlib.Path(tmp) / "packed_unary"
++        src.write_text(source)
++        compile_result = subprocess.run(
++            [cc, "-std=c11", "-O2", "-I",
++             str(ROOT / "templates" / "runtime"), str(src), "-o", str(exe), "-lm"],
++            capture_output=True, text=True)
++        if compile_result.returncode:
++            raise AssertionError(compile_result.stderr)
++        result = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
++    values = [float(v) for v in result.stdout.split()]
++    return values[0:4], values[4:8], values[8:12]
++
++
++class PackedUnarySseTest(unittest.TestCase):
++    def test_all_four_lanes_are_computed(self):
++        # movups xmm0,[ecx]; rsqrtps xmm1,xmm0; sqrtps xmm2,xmm0;
++        # rcpps xmm3,xmm0; movups [ecx+0x10],xmm1; movups [ecx+0x20],xmm2;
++        # movups [ecx+0x30],xmm3; ret
++        code = bytes.fromhex("0F1001 0F52C8 0F51D0 0F53D8"
++                             "0F114910 0F115120 0F115930 C3")
++        rsqrt, sqrt, rcp = _run(code, (4.0, 16.0, 64.0, 0.25))
++        for got, want in zip(rsqrt, (0.5, 0.25, 0.125, 2.0)):
++            self.assertAlmostEqual(got, want, places=6)
++        for got, want in zip(sqrt, (2.0, 4.0, 8.0, 0.5)):
++            self.assertAlmostEqual(got, want, places=6)
++        for got, want in zip(rcp, (0.25, 0.0625, 0.015625, 4.0)):
++            self.assertAlmostEqual(got, want, places=6)
++
++
++if __name__ == "__main__":
++    unittest.main()

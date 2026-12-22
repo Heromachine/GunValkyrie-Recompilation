@@ -1,0 +1,328 @@
+diff --git a/tools/recomp/lifter.py b/tools/recomp/lifter.py
+index 23d69bb..a8d859f 100644
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -557,19 +557,21 @@ def _make_condition(jcc, flag_setter, flag_ops):
+         return None
+ 
+     # ── dec/inc: result-based, CF unchanged ──
++    # From the result snapshot _lift_inc_dec stores in _fa/_fas, not from the
++    # operand: flag-preserving instructions between the inc/dec and the jcc
++    # may overwrite it.
+     if flag_setter in ("dec", "inc"):
+         if jcc in ("je", "jz"):
+-            return f"({lhs} == 0)", desc
++            return "(_fa == 0)", desc
+         if jcc in ("jne", "jnz"):
+-            return f"({lhs} != 0)", desc
++            return "(_fa != 0)", desc
+         if jcc == "js":
+-            return f"({_sf_value} < 0)", desc
++            return "(_fas < 0)", desc
+         if jcc == "jns":
+-            return f"({_sf_value} >= 0)", desc
++            return "(_fas >= 0)", desc
+         if jcc in ("jl", "jle", "jg", "jge"):
+-            cast = "(int32_t)" + lhs
+             op = {"jl": "<", "jle": "<=", "jg": ">", "jge": ">="}[jcc]
+-            return f"({cast} {op} 0)", desc
++            return f"(_fas {op} 0)", desc
+         return None
+ 
+     # ── neg: flags from (0 - a_orig), result is -a ──
+@@ -1393,9 +1395,21 @@ class Lifter:
+         # For sub-registers (al, cl, etc.), use the SET macro instead of ++
+         if ops[0].type == "reg" and ops[0].reg in (
+                 "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"):
+-            return [f"{val}{'++' if m == 'inc' else '--'};"]
++            out = [f"{val}{'++' if m == 'inc' else '--'};"]
+         else:
+-            return [_fmt_operand_write(ops[0], f"{val} {op_char} {delta}")]
++            out = [_fmt_operand_write(ops[0], f"{val} {op_char} {delta}")]
++        # Snapshot the result for the flag consumer (see _make_condition).
++        # A later flag-preserving write to the same operand -- `dec ecx;
++        # mov ecx, [esp+28h]; jne` in Gun Valkyrie's CRI ADX decoder
++        # (sub_0014AED0) -- must not change what ZF/SF meant. Re-reading the
++        # operand there turned the 16-sample inner loop into an endless one
++        # that wrote PCM through the heap.
++        width = _operand_width(ops[0]) or 4
++        mask = {1: "0xFFu", 2: "0xFFFFu"}.get(width, "0xFFFFFFFFu")
++        cast = {1: "(int8_t)", 2: "(int16_t)"}.get(width, "(int32_t)")
++        out.append(f"_fa = (uint32_t)({_fmt_operand_read(ops[0])}) & {mask}; "
++                   f"_fas = (int32_t){cast}(_fa); /* {m} result flags */")
++        return out
+ 
+     def _lift_neg(self, insn, ops, preserve_carry=False):
+         if len(ops) < 1:
+@@ -2932,6 +2946,13 @@ _SETCC_TRACKED = ("sete", "setne", "setb", "setae", "setbe", "seta",
+                   "setl", "setge", "setle", "setg", "sets", "setns")
+ _CMOVCC_TRACKED = ("cmove", "cmovne", "cmovb", "cmovae", "cmovbe", "cmova",
+                    "cmovl", "cmovge", "cmovle", "cmovg", "cmovs", "cmovns")
++# FCMOVcc reads CF/ZF/PF like the unsigned jcc of the same name. It used to
++# fall through to the "/* FPU: */" comment and move nothing, so Gun
++# Valkyrie's x87 max (sub_0014B840, fcmovne) always returned its second
++# argument and min (sub_0014B860, fcmove) likewise.
++_FCMOVCC_JCC = {"fcmovb": "jb", "fcmove": "je", "fcmovbe": "jbe",
++                "fcmovu": "jp", "fcmovnb": "jae", "fcmovne": "jne",
++                "fcmovnbe": "ja", "fcmovnu": "jnp"}
+ 
+ 
+ def lift_basic_block(lifter, bb, flag_state=None, cond_overrides=None,
+@@ -3075,6 +3096,21 @@ def lift_basic_block(lifter, bb, flag_state=None, cond_overrides=None,
+                 i += 1
+                 continue
+ 
++        if curr.mnemonic in _FCMOVCC_JCC:
++            src = re.search(r"st\((\d)\)\s*$", curr.op_str or "")
++            result = (_make_condition(_FCMOVCC_JCC[curr.mnemonic],
++                                      last_flag_setter, last_flag_ops)
++                      if last_flag_setter else None)
++            if src and result:
++                stmts.append(f"if ({result[0]}) fp_top() = fp_st({src.group(1)});"
++                             f" /* {curr.mnemonic} {curr.op_str} */")
++                i += 1
++                continue
++            stmts.append(f"#error \"{curr.mnemonic} at 0x{curr.address:08X}: "
++                         f"no flag source to lift it from\"")
++            i += 1
++            continue
++
+         # NEG sets CF when its operand is nonzero. Preserve that value when
+         # a later SBB/ADC consumes it, skipping over EFLAGS-preserving
+         # instructions (e.g. neg eax; push edi; sbb eax, eax).
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index 61bb298..f464963 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -731,6 +731,14 @@ class FunctionTranslator:
+             # width, so the branch tests what the compare saw.
+ 
+ 
++        # inc/dec always snapshot their result into _fa/_fas (_lift_inc_dec),
++        # so a function whose only flag setter is one needs them declared too.
++        if ("    uint32_t _fa = 0, _fb = 0;" not in lines
++                and any(insn.mnemonic in ("inc", "dec") for insn in instructions)):
++            lines.append("    uint32_t _fa = 0, _fb = 0;")
++            lines.append("    int32_t _fas = 0, _fbs = 0;")
++            lines.append("    (void)_fa; (void)_fb; (void)_fas; (void)_fbs;")
++
+         # Add _cf for carry-dependent instructions (sbb, adc, rcl, rcr)
+         has_carry = any(insn.mnemonic in ("sbb", "adc", "rcl", "rcr")
+                         for insn in instructions)
+diff --git a/tools/recomp/test_lifter_sign_flag.py b/tools/recomp/test_lifter_sign_flag.py
+index a1a916a..64f2a10 100644
+--- a/tools/recomp/test_lifter_sign_flag.py
++++ b/tools/recomp/test_lifter_sign_flag.py
+@@ -17,18 +17,25 @@ def _lift_sign_branch(setter, reg, branch):
+ 
+ 
+ class SignFlagWidthTest(unittest.TestCase):
++    # inc/dec snapshot their result into _fa/_fas at the operand's width and
++    # the branch reads the snapshot (see test_lifter_incdec_flags.py).
+     def test_dec_al_js_tests_bit_7(self):
+         generated = _lift_sign_branch("dec", "al", "js")
+-        self.assertIn("((int8_t)(LO8(eax)) < 0)", generated)
++        self.assertIn("_fa = (uint32_t)(LO8(eax)) & 0xFFu; "
++                      "_fas = (int32_t)(int8_t)(_fa);", generated)
++        self.assertIn("(_fas < 0)", generated)
+         self.assertNotIn("(int32_t)LO8(eax)", generated)
+ 
+     def test_dec_ax_jns_tests_bit_15(self):
+         generated = _lift_sign_branch("dec", "ax", "jns")
+-        self.assertIn("((int16_t)(LO16(eax)) >= 0)", generated)
++        self.assertIn("_fa = (uint32_t)(LO16(eax)) & 0xFFFFu; "
++                      "_fas = (int32_t)(int16_t)(_fa);", generated)
++        self.assertIn("(_fas >= 0)", generated)
+ 
+     def test_dec_eax_js_tests_bit_31(self):
+         generated = _lift_sign_branch("dec", "eax", "js")
+-        self.assertIn("((int32_t)(eax) < 0)", generated)
++        self.assertIn("_fas = (int32_t)(int32_t)(_fa);", generated)
++        self.assertIn("(_fas < 0)", generated)
+ 
+     def test_narrow_add_js_uses_the_same_width_rule(self):
+         add = Instruction(0, 2, "add", "cl, dl", "")
+diff --git a/tools/recomp/test_lifter_incdec_flags.py b/tools/recomp/test_lifter_incdec_flags.py
+new file mode 100644
+index 0000000..f775e02
+--- /dev/null
++++ b/tools/recomp/test_lifter_incdec_flags.py
+@@ -0,0 +1,77 @@
++"""Execute a dec-counted loop whose counter register is overwritten before jne.
++
++`dec ecx; ...; mov ecx, <something else>; jne loop` branches on the ZF the dec
++set; mov does not touch flags. The lifter used to rebuild that ZF from ecx's
++value at the jne, so a reload in between decided the branch instead. Gun
++Valkyrie's CRI ADX decoder (sub_0014AED0) has exactly this shape: its
++16-sample inner loop never ended and wrote PCM through the heap.
++"""
++import pathlib
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++from . import config
++from .translator import FunctionTranslator
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++BASE = 0x10000
++
++
++def _translate(code):
++    config._install(
++        [config.Section(".text", BASE, len(code), 0, len(code), True)],
++        entry_point=BASE, kernel_thunk_addr=BASE, origin="incdec-flags-test")
++    db = {BASE: {"start": f"0x{BASE:08X}", "end": BASE + len(code),
++                 "_addr": BASE, "size": len(code)}}
++    return FunctionTranslator(code, db).translate_function(BASE, db[BASE])
++
++
++class IncDecFlagsTest(unittest.TestCase):
++    def test_dec_zero_flag_survives_a_reload_of_the_counter(self):
++        cc = shutil.which("cc")
++        if not cc:
++            raise unittest.SkipTest("C compiler required")
++        # xor eax,eax; mov edx,3
++        # L: inc eax; mov ecx,edx; dec ecx; mov edx,ecx; mov ecx,0x1234; jne L
++        # ret
++        code = bytes.fromhex("31C0 BA03000000"
++                             "40 89D1 49 89CA B934120000 75F3"
++                             "C3")
++        source = (
++            '#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n'
++            '#include <stdio.h>\n'
++            'RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;\n'
++            'RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;\n'
++            'RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;\n'
++            'RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;\n'
++            'ptrdiff_t g_xbox_mem_offset;\n'
++            'static uint32_t memory[1024];\n'
++            + _translate(code) +
++            '\nint main(void) {\n'
++            ' g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)memory;\n'
++            ' g_esp = 0x800;\n'
++            ' sub_00010000();\n'
++            ' printf("%u\\n", g_eax);\n'
++            ' return 0;\n}\n')
++        with tempfile.TemporaryDirectory() as tmp:
++            src = pathlib.Path(tmp) / "incdec.c"
++            exe = pathlib.Path(tmp) / "incdec"
++            src.write_text(source)
++            built = subprocess.run(
++                [cc, "-std=c11", "-O2", "-I",
++                 str(ROOT / "templates" / "runtime"), str(src), "-o", str(exe)],
++                capture_output=True, text=True)
++            if built.returncode:
++                raise AssertionError(built.stderr)
++            try:
++                ran = subprocess.run([str(exe)], check=True, capture_output=True,
++                                     text=True, timeout=10)
++            except subprocess.TimeoutExpired:
++                self.fail("loop never ended: jne read the reloaded ecx, not dec's ZF")
++        self.assertEqual(ran.stdout.split(), ["3"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/recomp/test_lifter_fcmov.py b/tools/recomp/test_lifter_fcmov.py
+new file mode 100644
+index 0000000..291c745
+--- /dev/null
++++ b/tools/recomp/test_lifter_fcmov.py
+@@ -0,0 +1,95 @@
++"""Execute x87 max/min built on FCMOVcc.
++
++FCMOVcc used to lift to a comment, so nothing moved. Gun Valkyrie's max
++(sub_0014B840: fcom; fnstsw ax; test ah, 1; fcmovne) then always returned its
++second argument. Its stage tables were built with the wrong extents and the
++player's acceleration came out about five times too small in the attract demo.
++"""
++import pathlib
++import shutil
++import struct
++import subprocess
++import tempfile
++import unittest
++
++from . import config
++from .translator import FunctionTranslator
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++BASE = 0x10000
++
++# fld [esp+4]; fld [esp+8]; fcom st(1); xor eax,eax; fnstsw ax; test ah,1;
++# fcmov<cc> st(0),st(1); fxch st(1); fstp st(0); ret
++MAX = "D9442404 D9442408 D8D1 33C0 DFE0 F6C401 DBC9 D9C9 DDD8 C3"   # fcmovne
++MIN = "D9442404 D9442408 D8D1 33C0 DFE0 F6C401 DAC9 D9C9 DDD8 C3"   # fcmove
++# fld [esp+4]; fld [esp+8]; fcomi st(1); fcmovnbe st(0),st(1); fxch; fstp; ret
++FCOMI_MIN = "D9442404 D9442408 DBF1 DBD1 D9C9 DDD8 C3"
++
++
++def _translate(code):
++    config._install(
++        [config.Section(".text", BASE, len(code), 0, len(code), True)],
++        entry_point=BASE, kernel_thunk_addr=BASE, origin="fcmov-test")
++    db = {BASE: {"start": f"0x{BASE:08X}", "end": BASE + len(code),
++                 "_addr": BASE, "size": len(code)}}
++    return FunctionTranslator(code, db).translate_function(BASE, db[BASE])
++
++
++def _run(hexcode, pairs):
++    cc = shutil.which("cc")
++    if not cc:
++        raise unittest.SkipTest("C compiler required")
++    code = bytes.fromhex(hexcode.replace(" ", ""))
++    calls = "".join(
++        f' MEM32(0x804) = 0x{struct.unpack("<I", struct.pack("<f", a))[0]:08X}u;'
++        f' MEM32(0x808) = 0x{struct.unpack("<I", struct.pack("<f", b))[0]:08X}u;'
++        ' g_esp = 0x800; sub_00010000();'
++        ' printf("%g\\n", g_fp_stack[g_fp_top]); g_fp_top = (g_fp_top + 1) & 7;\n'
++        for a, b in pairs)
++    source = (
++        '#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n'
++        '#include <stdio.h>\n'
++        'RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;\n'
++        'RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;\n'
++        'RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;\n'
++        'RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;\n'
++        'RECOMP_TLS double g_fp_stack[8]; RECOMP_TLS int g_fp_top;\n'
++        'RECOMP_TLS int g_fp_cmp; RECOMP_TLS uint16_t g_fp_control_word;\n'
++        'ptrdiff_t g_xbox_mem_offset;\n'
++        'static uint32_t memory[1024];\n'
++        + _translate(code) +
++        '\nint main(void) {\n'
++        ' g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)memory;\n'
++        + calls + ' return 0;\n}\n')
++    with tempfile.TemporaryDirectory() as tmp:
++        src = pathlib.Path(tmp) / "fcmov.c"
++        exe = pathlib.Path(tmp) / "fcmov"
++        src.write_text(source)
++        built = subprocess.run(
++            [cc, "-std=c11", "-O2", "-I", str(ROOT / "templates" / "runtime"),
++             str(src), "-o", str(exe), "-lm"], capture_output=True, text=True)
++        if built.returncode:
++            raise AssertionError(built.stderr + source)
++        ran = subprocess.run([str(exe)], check=True, capture_output=True,
++                             text=True, timeout=10)
++    return [float(v) for v in ran.stdout.split()]
++
++
++PAIRS = [(1.0, 5.0), (5.0, 1.0), (-2.0, -3.0), (4.0, 4.0)]
++
++
++class FcmovTest(unittest.TestCase):
++    def test_fcmovne_max(self):
++        self.assertEqual(_run(MAX, PAIRS), [max(a, b) for a, b in PAIRS])
++
++    def test_fcmove_min(self):
++        self.assertEqual(_run(MIN, PAIRS), [min(a, b) for a, b in PAIRS])
++
++    def test_fcmovnbe_after_fcomi(self):
++        # st0 = b, st1 = a; fcomi sets CF/ZF from b vs a; fcmovnbe moves a
++        # when b > a: the minimum.
++        self.assertEqual(_run(FCOMI_MIN, PAIRS), [min(a, b) for a, b in PAIRS])
++
++
++if __name__ == "__main__":
++    unittest.main()

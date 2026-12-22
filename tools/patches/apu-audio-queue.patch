@@ -1,0 +1,200 @@
+diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
+index fb3dfb8..7c53b01 100644
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -487,6 +487,33 @@ static void throttle(MCPXAPUState *d)
+         return;
+     }
+ 
++    /* With XAudio2 running, pace by how full its queue is, as xemu paces by
++     * its audio FIFO: produce while fewer than XBOXRECOMP_AUDIO_QUEUE cycles
++     * (default 8, ~43 ms) are queued. The wall-clock schedule below drops
++     * its debt whenever this thread runs a cycle late, so the queue sat at
++     * one to four 5.3 ms buffers and ran dry between submissions under load:
++     * short gaps heard as "flappy" or choppy sound. Bounded at 50 ms so a
++     * device that stops pulling cannot stop the APU. */
++    {
++        static int target = -1;
++        if (target < 0) {
++            const char *e = getenv("XBOXRECOMP_AUDIO_QUEUE");
++            target = e ? atoi(e) : 8;
++            if (target > 20) target = 20;
++        }
++        if (target > 0 && xa2_queued() >= 0) {
++            int64_t start_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
++            int64_t now_us = start_us;
++            while (!d->pause_requested && xa2_queued() >= target &&
++                   now_us - start_us < 50000) {
++                qemu_cond_timedwait(&d->cond, &d->lock, 1);
++                now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
++            }
++            d->sleep_acc_us += (int)(now_us - start_us);
++            return;
++        }
++    }
++
+     int64_t now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+ 
+     if (d->next_frame_time_us == 0 ||
+diff --git a/src/apu/apu_xaudio2.c b/src/apu/apu_xaudio2.c
+index 36002f2..7ae5506 100644
+--- a/src/apu/apu_xaudio2.c
++++ b/src/apu/apu_xaudio2.c
+@@ -190,6 +190,15 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
+     return 1;
+ }
+ 
++/* Buffers XAudio2 has not finished playing, or -1 when it is not running. */
++int xa2_queued(void)
++{
++    XAUDIO2_VOICE_STATE state;
++    if (!g_xa2_initialized || !g_xa2_source) return -1;
++    IXAudio2SourceVoice_GetState(g_xa2_source, &state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
++    return (int)state.BuffersQueued;
++}
++
+ int xa2_get_buffer_size(void)
+ {
+     return XA2_BUF_SAMPLES;
+@@ -202,5 +211,6 @@ void xa2_shutdown(void)                               {}
+ int  xa2_is_active(void)                              { return 0; }
+ int  xa2_submit_samples(const int16_t *s, int n)      { (void)s; (void)n; return 0; }
+ int  xa2_get_buffer_size(void)                        { return 0; }
++int  xa2_queued(void)                                 { return -1; }
+ 
+ #endif /* _WIN32 */
+diff --git a/src/apu/apu_xaudio2.h b/src/apu/apu_xaudio2.h
+index 83e652d..6b0145e 100644
+--- a/src/apu/apu_xaudio2.h
++++ b/src/apu/apu_xaudio2.h
+@@ -21,4 +21,7 @@ int xa2_submit_samples(const int16_t *samples, int num_samples);
+ /* Get the preferred buffer size in samples. */
+ int xa2_get_buffer_size(void);
+ 
++/* Buffers queued and not yet played, or -1 when XAudio2 is not running. */
++int xa2_queued(void);
++
+ #endif /* APU_XAUDIO2_H */
+diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
+index 19635a9..81393b8 100644
+--- a/src/apu/apu_vp.c
++++ b/src/apu/apu_vp.c
+@@ -959,6 +959,25 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+                         linear_addr += 4;
+                     }
+                 }
++                {
++                    /* Meter: blocks the decoder rejects (bad header: step
++                     * index > 88 or a non-zero reserved byte), which leave
++                     * adpcm_decoded holding stale samples. Bytes read from
++                     * the wrong address show up here first. */
++                    static unsigned good, bad;
++                    const uint8_t *h = (const uint8_t *)adpcm_block;
++                    if (h[2] > 88 || h[3] || (channels == 2 && (h[6] > 88 || h[7]))) {
++                        if (bad++ < 10)
++                            fprintf(stderr, "[APU] bad ADPCM block: voice %u ba=%08X block %u "
++                                    "header %02X %02X %02X %02X stream=%d sge0=%08X\n",
++                                    v, ba, block_index, h[0], h[1], h[2], h[3], (int)stream,
++                                    ldl_le_phys(address_space_memory, d->regs[NV_PAPU_VPSGEADDR]));
++                    } else {
++                        good++;
++                    }
++                    if ((good + bad) % 200000 == 0)
++                        fprintf(stderr, "[APU] ADPCM blocks: %u good, %u bad\n", good, bad);
++                }
+                 adpcm_decode_block(adpcm_decoded, (uint8_t *)adpcm_block,
+                                    block_size, channels);
+                 adpcm_block_index = block_index;
+@@ -1156,6 +1175,9 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
+  * Voice processing (main per-voice function)
+  * ============================================================ */
+ 
++/* VP frame number, for dating [APUROUTE] lines. */
++static uint32_t g_apu_route_frame;
++
+ static void voice_process(MCPXAPUState *d,
+                           float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
+                           float sample_buf[NUM_SAMPLES_PER_FRAME][2],
+@@ -1354,6 +1376,74 @@ static void voice_process(MCPXAPUState *d,
+         }
+     }
+ 
++    /* XBOXRECOMP_APU_ROUTE_LOG=1: one [APUROUTE] line whenever a voice
++     * starts (a new buffer, or active again after a frame or more off),
++     * with each of its 8 sends as bin:gain dB (volume over headroom, before
++     * the envelope), to see where a given sound goes. The VP frame number
++     * (1500 per second) dates it. */
++    {
++        static int route_log = -1;
++        static uint32_t last_ba[MCPX_HW_MAX_VOICES];
++        static uint32_t last_seen[MCPX_HW_MAX_VOICES];
++        if (route_log < 0) {
++            const char *e = getenv("XBOXRECOMP_APU_ROUTE_LOG");
++            route_log = e && e[0] == '1';
++        }
++        uint32_t ba = voice_get_mask(d, v, NV_PAVS_VOICE_CUR_PSL_START,
++                                     NV_PAVS_VOICE_CUR_PSL_START_BA);
++        bool started = false;
++        if (route_log && v < MCPX_HW_MAX_VOICES) {
++            started = ba != last_ba[v] || g_apu_route_frame - last_seen[v] > 1;
++            last_ba[v] = ba;
++            last_seen[v] = g_apu_route_frame;
++        }
++        if (started) {
++            char line[256];
++            int n = 0;
++            for (int b = 0; b < 8; b++) {
++                float hr = ((v < MCPX_HW_MAX_3D_VOICES) && (b < 4))
++                    ? (float)(1 << d->vp.hrtf_headroom)
++                    : (float)(1 << d->vp.submix_headroom[bin[b]]);
++                float g = attenuate(vol[b]) / hr;
++                n += snprintf(line + n, sizeof(line) - n, " %d:%.1f", bin[b],
++                              g > 1e-6f ? 20.0f * log10f(g) : -99.0f);
++            }
++            uint32_t ebo = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT,
++                                          NV_PAVS_VOICE_PAR_NEXT_EBO);
++            int16_t pitch = (int16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
++                                NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH);
++            fprintf(stderr, "[APUROUTE] f=%u v=%u list=%d ba=0x%06X ebo=%u rate=%.0f ch=%d ea=%.2f sends%s\n",
++                    g_apu_route_frame, v, voice_list, ba, ebo, 48000.0 * pow(2.0, pitch / 4096.0),
++                    channels, ea_value, line);
++        }
++    }
++
++    /* XBOXRECOMP_APU_3D_TRACE=1: every 0.1 s (150 VP frames), one
++     * [APU3D] line per active 3D-list voice with its sends, HRTF target and
++     * pitch, to see whether a moving 3D sound's parameters are updated. */
++    {
++        static int trace3d = -1;
++        if (trace3d < 0) {
++            const char *e = getenv("XBOXRECOMP_APU_3D_TRACE");
++            trace3d = e && e[0] == '1';
++        }
++        if (trace3d && voice_list == 1 && g_apu_route_frame % 150 == 0) {
++            char line[256];
++            int n = 0;
++            for (int b = 0; b < 8; b++) {
++                float g = attenuate(vol[b]);
++                n += snprintf(line + n, sizeof(line) - n, " %d:%.1f", bin[b],
++                              g > 1e-6f ? 20.0f * log10f(g) : -99.0f);
++            }
++            fprintf(stderr, "[APU3D] f=%u v=%u ebo=%u hrtf=%u pitch=%d ea=%.2f sends%s\n",
++                    g_apu_route_frame, v,
++                    voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT, NV_PAVS_VOICE_PAR_NEXT_EBO),
++                    voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET, NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE),
++                    (int16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK, NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH),
++                    ea_value, line);
++        }
++    }
++
+     /* Mix into bins */
+     for (int b = 0; b < 8; b++) {
+         float g = ea_value;
+@@ -1396,6 +1486,7 @@ static void voice_process(MCPXAPUState *d,
+ void mcpx_apu_vp_frame(MCPXAPUState *d,
+                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+ {
++    g_apu_route_frame++;
+     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
+ 
+     {

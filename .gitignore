@@ -1,0 +1,19 @@
+# The user's disc and all game-derived output stay outside version control.
+game_files/
+src/recomp/gen/
+build/
+build-*/
+*.exe
+*.dll
+*.log
+*.png
+__pycache__/
+
+
+# Isolated toolchain repositories and game-derived research/artifacts.
+/toolchains/
+/research/
+/artifacts/
+
+# The launcher build (launcher-win/build.sh).
+/launcher-win/out/

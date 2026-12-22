@@ -1,0 +1,601 @@
+diff --git i/src/kernel/kernel_bridge.c w/src/kernel/kernel_bridge.c
+index 0a538c9..9f30aac 100644
+--- i/src/kernel/kernel_bridge.c
++++ w/src/kernel/kernel_bridge.c
+@@ -889,12 +889,36 @@ static void bridge_NtAllocateVirtualMemory(void)
+  */
+ static void bridge_NtFreeVirtualMemory(void)
+ {
+-    uint32_t base_ptr = STACK_ARG(0);
+-    uint32_t size_ptr = STACK_ARG(1);
++    uint32_t base_ptr = STACK_ARG(0); /* PVOID* in Xbox VA: 32-bit slot */
++    uint32_t size_ptr = STACK_ARG(1); /* PULONG in Xbox VA: 32-bit slot */
+     uint32_t free_type = STACK_ARG(2);
++    uint32_t base, size;
+ 
+-    g_eax = (uint32_t)xbox_NtFreeVirtualMemory(
+-        XBOX_TO_NATIVE(base_ptr), XBOX_TO_NATIVE(size_ptr), free_type);
++    /* The guest's pointer slots are four bytes wide. Passing them to the
++     * native kernel function reads/writes eight bytes and eventually calls
++     * VirtualFree on Xbox RAM, which is backed by a file mapping. The guest
++     * heap table, not VirtualFree, owns allocations made by the bridge above.
++     * Only support the observed full-release form: MEM_RELEASE with size 0.
++     * MEM_DECOMMIT and mixed flags need separate region tracking. */
++    if (free_type != MEM_RELEASE ||
++        base_ptr < XBOX_BASE_ADDRESS || size_ptr < XBOX_BASE_ADDRESS ||
++        g_xbox_total_ram < sizeof(uint32_t) ||
++        base_ptr > g_xbox_total_ram - sizeof(uint32_t) ||
++        size_ptr > g_xbox_total_ram - sizeof(uint32_t)) {
++        g_eax = (uint32_t)STATUS_INVALID_PARAMETER;
++        return;
++    }
++
++    base = BRIDGE_MEM32(base_ptr);
++    size = BRIDGE_MEM32(size_ptr);
++    if (size != 0 || !xbox_HeapTryFree(base)) {
++        g_eax = (uint32_t)STATUS_INVALID_PARAMETER;
++        return;
++    }
++
++    BRIDGE_MEM32(base_ptr) = 0;
++    BRIDGE_MEM32(size_ptr) = 0;
++    g_eax = 0; /* STATUS_SUCCESS */
+ }
+ 
+ /* ── ExAllocatePool / ExAllocatePoolWithTag (ordinals 15, 16) ─
+diff --git i/src/kernel/xbox_memory_layout.c w/src/kernel/xbox_memory_layout.c
+index 2fb418c..acc3066 100644
+--- i/src/kernel/xbox_memory_layout.c
++++ w/src/kernel/xbox_memory_layout.c
+@@ -16,7 +16,7 @@
+ #include "kernel.h"
+ #include <stdio.h>
+ #include <string.h>
+-#include <stdlib.h>   /* getenv, for XBOXRECOMP_MEDIA_PATCH */
++#include <stdlib.h>   /* getenv, for runtime diagnostic/patch switches */
+ 
+ /* XBE header field offsets (per xboxdevwiki.net/Xbe) */
+ #define XBE_MAGIC_OFFSET        0x0000
+@@ -1193,19 +1193,18 @@ ptrdiff_t xbox_GetMemoryOffset(void)
+ 
+ /* ── Dynamic heap allocator ────────────────────────────────
+  *
+- * Simple bump allocator for MmAllocateContiguousMemory and similar.
++ * Simple tracked allocator for guest heap requests.
+  * Returns Xbox VAs within the mapped region so MEM32() works correctly.
+- * No free support (bump-only for now).
++ * The bump pointer grows for new blocks; released blocks can be reused.
+  */
+ static uint32_t g_heap_next = XBOX_HEAP_BASE;
+ 
+ static int g_heap_alloc_count = 0;
+ 
+-/* Block table backing xbox_HeapFree. A bump pointer alone never reclaims,
+- * which is fine for a title that allocates once and fatal for a debug build
+- * that churns. Flat array rather than an intrusive list: allocations come back
+- * in bump order, so index order is address order and coalescing is a
+- * neighbour check. */
++/* Block table backing xbox_HeapFree. Entries remain sorted by address.
++ * Reuse splits a free entry around the aligned request, and free coalesces
++ * adjacent entries, so a small request does not consume a large asset block.
++ * Flat metadata avoids writing into live guest allocations. */
+ #define XBOX_HEAP_MAX_BLOCKS 65536
+ static struct { uint32_t addr; uint32_t size; uint8_t free; }
+     g_heap_blocks[XBOX_HEAP_MAX_BLOCKS];
+@@ -1253,8 +1252,10 @@ void xbox_FreeThreadStack(uint32_t stack_top)
+ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
+ {
+     uint32_t result;
++    uint64_t aligned_next;
+ 
+     if (alignment < 4) alignment = 4;
++    if (alignment & (alignment - 1)) return 0;
+ 
+     /* Enforce minimum allocation size.
+      * The Xbox D3D8 code sometimes computes resource sizes from GPU
+@@ -1270,20 +1271,76 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
+      * with E_OUTOFMEMORY -- which the title reports by clearing
+      * global_d3d_device, so the rasterizer asserts and startup stops. */
+     for (int i = 0; i < g_heap_block_count; i++) {
+-        if (!g_heap_blocks[i].free || g_heap_blocks[i].size < size) {
++        uint64_t aligned, end;
++        uint32_t prefix, suffix;
++        int extra, j;
++
++        if (!g_heap_blocks[i].free || !g_heap_blocks[i].size) {
+             continue;
+         }
+-        if (g_heap_blocks[i].addr & (alignment - 1)) {
+-            continue;   /* wrong alignment for this request */
++        end = (uint64_t)g_heap_blocks[i].addr + g_heap_blocks[i].size;
++        aligned = ((uint64_t)g_heap_blocks[i].addr + alignment - 1) &
++                  ~((uint64_t)alignment - 1);
++        if (aligned > UINT32_MAX || aligned > end || size > end - aligned) {
++            continue;
++        }
++        prefix = (uint32_t)(aligned - g_heap_blocks[i].addr);
++        suffix = (uint32_t)(end - aligned - size);
++        extra = (prefix != 0) + (suffix != 0);
++        if (g_heap_block_count > XBOX_HEAP_MAX_BLOCKS - extra) {
++            continue; /* cannot represent both remainders safely */
++        }
++
++        /* Make room before changing the entry. Keep address order, including
++         * any free prefix/suffix, so release can coalesce in either direction. */
++        if (extra) {
++            memmove(&g_heap_blocks[i + 1 + extra], &g_heap_blocks[i + 1],
++                    (size_t)(g_heap_block_count - i - 1) * sizeof(g_heap_blocks[0]));
++        }
++        result = (uint32_t)aligned;
++        j = i;
++        if (prefix) {
++            g_heap_blocks[j].addr = (uint32_t)(aligned - prefix);
++            g_heap_blocks[j].size = prefix;
++            g_heap_blocks[j++].free = 1;
++        }
++        g_heap_blocks[j].addr = result;
++        g_heap_blocks[j].size = size;
++        g_heap_blocks[j++].free = 0;
++        if (suffix) {
++            g_heap_blocks[j].addr = result + size;
++            g_heap_blocks[j].size = suffix;
++            g_heap_blocks[j].free = 1;
++        }
++        g_heap_block_count += extra;
++
++        /* Diagnostic only. The free remainders stay available for later
++         * requests; unlike the old whole-block reuse, none is stranded. */
++        {
++            static int trace_reuse = -1;
++            if (trace_reuse < 0) {
++                const char *env = getenv("XBOXRECOMP_HEAP_TRACE");
++                trace_reuse = env && strcmp(env, "1") == 0;
++            }
++            if (trace_reuse) {
++                fprintf(stderr,
++                        "  [HEAP] reuse requested=%u block=%u allocated=%u free_prefix=%u free_suffix=%u va=0x%08X\n",
++                        size, prefix + size + suffix, size, prefix, suffix, result);
++            }
+         }
+-        g_heap_blocks[i].free = 0;
+-        result = g_heap_blocks[i].addr;
+         memset((void *)((uintptr_t)result + g_memory_offset), 0, size);
+         return result;
+     }
+ 
+     /* Align the next pointer */
+-    result = (g_heap_next + alignment - 1) & ~(alignment - 1);
++    aligned_next = ((uint64_t)g_heap_next + alignment - 1) &
++                   ~((uint64_t)alignment - 1);
++
++    if (g_heap_block_count >= XBOX_HEAP_MAX_BLOCKS) {
++        fprintf(stderr, "xbox_HeapAlloc: block metadata full (%d entries, requested %u)\n",
++                g_heap_block_count, size);
++        return 0;
++    }
+ 
+     /* `result + size` is 32-bit and WRAPS, so the obvious form of this check
+      * (result + size > XBOX_HEAP_TOP) passes for a wild size and lets the
+@@ -1297,7 +1354,7 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
+      * Subtracting instead keeps everything in range and cannot wrap, so a
+      * bogus request now fails loudly as out-of-memory with the size printed.
+      * HeroLab, Xbox Recompiler project, task 999ce5ca (2026-09-04). */
+-    if (result > XBOX_HEAP_TOP || size > XBOX_HEAP_TOP - result) {
++    if (aligned_next > XBOX_HEAP_TOP || size > XBOX_HEAP_TOP - aligned_next) {
+         fprintf(stderr, "xbox_HeapAlloc: out of memory (requested %u, used %u/%u)\n",
+                 size, g_heap_next - XBOX_HEAP_BASE,
+                 (unsigned)(XBOX_HEAP_TOP - XBOX_HEAP_BASE));
+@@ -1332,17 +1389,16 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
+         return 0;
+     }
+ 
++    result = (uint32_t)aligned_next;
+     g_heap_next = result + size;
+ 
+     /* Zero-fill the allocated block (Xbox memory is always zeroed) */
+     memset((void *)((uintptr_t)result + g_memory_offset), 0, size);
+ 
+-    if (g_heap_block_count < XBOX_HEAP_MAX_BLOCKS) {
+-        g_heap_blocks[g_heap_block_count].addr = result;
+-        g_heap_blocks[g_heap_block_count].size = size;
+-        g_heap_blocks[g_heap_block_count].free = 0;
+-        g_heap_block_count++;
+-    }
++    g_heap_blocks[g_heap_block_count].addr = result;
++    g_heap_blocks[g_heap_block_count].size = size;
++    g_heap_blocks[g_heap_block_count].free = 0;
++    g_heap_block_count++;
+ 
+     g_heap_alloc_count++;
+     /* Rate-limited: a debug title makes thousands of these and the log is a
+@@ -1358,12 +1414,12 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
+     return result;
+ }
+ 
+-void xbox_HeapFree(uint32_t xbox_va)
++int xbox_HeapTryFree(uint32_t xbox_va)
+ {
+     static int frees = 0, matched = 0;
+ 
+     if (!xbox_va) {
+-        return;
++        return 0;
+     }
+     frees++;
+     if (frees <= 8) {
+@@ -1382,24 +1438,33 @@ void xbox_HeapFree(uint32_t xbox_va)
+             fflush(stderr);
+         }
+ 
+-        /* Coalesce with neighbours. Blocks are recorded in bump order, so
+-         * index order is address order and adjacency is a simple end==start
+-         * test. Keeps large contiguous requests satisfiable after a lot of
+-         * small churn. */
+-        if (i + 1 < g_heap_block_count && g_heap_blocks[i + 1].free &&
+-            g_heap_blocks[i].addr + g_heap_blocks[i].size == g_heap_blocks[i + 1].addr) {
+-            g_heap_blocks[i].size += g_heap_blocks[i + 1].size;
+-            g_heap_blocks[i + 1].size = 0;
+-            g_heap_blocks[i + 1].addr = 0;
+-        }
++        /* Coalesce and remove consumed metadata rather than leaving zero-size
++         * tombstones that break address order after later splits. */
+         if (i > 0 && g_heap_blocks[i - 1].free &&
+-            g_heap_blocks[i - 1].addr + g_heap_blocks[i - 1].size == g_heap_blocks[i].addr) {
++            (uint64_t)g_heap_blocks[i - 1].addr + g_heap_blocks[i - 1].size ==
++                g_heap_blocks[i].addr) {
+             g_heap_blocks[i - 1].size += g_heap_blocks[i].size;
+-            g_heap_blocks[i].size = 0;
+-            g_heap_blocks[i].addr = 0;
++            memmove(&g_heap_blocks[i], &g_heap_blocks[i + 1],
++                    (size_t)(g_heap_block_count - i - 1) * sizeof(g_heap_blocks[0]));
++            g_heap_block_count--;
++            i--;
+         }
+-        return;
++        if (i + 1 < g_heap_block_count && g_heap_blocks[i + 1].free &&
++            (uint64_t)g_heap_blocks[i].addr + g_heap_blocks[i].size ==
++                g_heap_blocks[i + 1].addr) {
++            g_heap_blocks[i].size += g_heap_blocks[i + 1].size;
++            memmove(&g_heap_blocks[i + 1], &g_heap_blocks[i + 2],
++                    (size_t)(g_heap_block_count - i - 2) * sizeof(g_heap_blocks[0]));
++            g_heap_block_count--;
++        }
++        return 1;
+     }
++    return 0;
++}
++
++void xbox_HeapFree(uint32_t xbox_va)
++{
++    (void)xbox_HeapTryFree(xbox_va);
+ }
+ 
+ /* ================================================================
+diff --git i/src/kernel/xbox_memory_layout.h w/src/kernel/xbox_memory_layout.h
+index 6adc180..cfa4524 100644
+--- i/src/kernel/xbox_memory_layout.h
++++ w/src/kernel/xbox_memory_layout.h
+@@ -386,10 +386,19 @@ void xbox_init_fake_tib(void);
+ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
+ 
+ /**
+- * Free a block from the Xbox heap. Currently a no-op (bump allocator).
++ * Free a block from the Xbox heap. Unknown or already freed addresses are
++ * ignored, as required by existing callers.
+  */
+ void xbox_HeapFree(uint32_t xbox_va);
+ 
++/**
++ * Release an exact, live Xbox heap allocation. Returns 1 when the block was
++ * released, or 0 for an unknown, interior, or already freed address. This is
++ * used by NtFreeVirtualMemory, which must report a failed release to the guest.
++ * Thread-safe: no (same allocator contract as xbox_HeapAlloc).
++ */
++int xbox_HeapTryFree(uint32_t xbox_va);
++
+ /**
+  * Allocate from the contiguous ("physical") window at XBOX_CONTIG_BASE, which
+  * is where MmAllocateContiguousMemory(Ex) belongs. Returns an Xbox VA in the
+diff --git 1/tools/recomp/test_runtime_vm_free.py 2/tools/recomp/test_runtime_vm_free.py
+new file mode 100644
+index 0000000..07c63c6
+--- /dev/null
++++ 2/tools/recomp/test_runtime_vm_free.py
+@@ -0,0 +1,297 @@
++"""Compile the production guest heap allocator and NtFreeVirtualMemory bridge.
++
++The Xbox caller passes PVOID* and PULONG as adjacent 32-bit guest slots.
++The bridge must release a tracked allocation without calling native VirtualFree
++on the file-mapped Xbox RAM or overwriting neighboring guest words.
++"""
++
++import pathlib
++import os
++import re
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++
++
++def _extract(source, pattern):
++    match = re.search(pattern, source, re.M | re.S)
++    if not match:
++        raise AssertionError(f"production function not found: {pattern}")
++    return match.group(0)
++
++
++class RuntimeVmFreeTest(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cc = shutil.which("cc")
++        if not cc:
++            raise unittest.SkipTest("C compiler required")
++
++        memory = (ROOT / "src/kernel/xbox_memory_layout.c").read_text()
++        bridge = (ROOT / "src/kernel/kernel_bridge.c").read_text()
++        pieces = [
++            _extract(memory, r"^static uint32_t g_heap_next = .*?;$"),
++            _extract(memory, r"^static int g_heap_alloc_count = .*?;$"),
++            _extract(memory, r"^#define XBOX_HEAP_MAX_BLOCKS .*?g_heap_block_count = 0;"),
++            _extract(memory, r"^uint32_t xbox_HeapAlloc\(uint32_t size, uint32_t alignment\)\n\{.*?^\}"),
++            _extract(memory, r"^int xbox_HeapTryFree\(uint32_t xbox_va\)\n\{.*?^\}"),
++            _extract(memory, r"^void xbox_HeapFree\(uint32_t xbox_va\)\n\{.*?^\}"),
++            _extract(bridge, r"^static void bridge_NtFreeVirtualMemory\(void\)\n\{.*?^\}"),
++        ]
++        harness = r"""
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#define XBOX_BASE_ADDRESS 0x00010000u
++#define XBOX_HEAP_BASE 0x00F80000u
++#define XBOX_HEAP_TOP ((uint32_t)g_xbox_total_ram)
++#define MEM_RELEASE 0x8000u
++#define STATUS_INVALID_PARAMETER 0xC000000Du
++static size_t g_xbox_total_ram = 64u * 1024u * 1024u;
++static ptrdiff_t g_memory_offset;
++static uint32_t g_esp = 0x20000u;
++static uint32_t g_eax;
++#define BRIDGE_MEM32(addr) (*(volatile uint32_t *)((uintptr_t)(addr) + g_memory_offset))
++#define STACK_ARG(n) BRIDGE_MEM32(g_esp + (n) * 4u)
++""" + "\n".join(pieces) + r"""
++static void check(int condition, const char *message)
++{
++    if (!condition) { fprintf(stderr, "%s\n", message); exit(1); }
++}
++
++static void release(uint32_t base_slot, uint32_t size_slot, uint32_t flags)
++{
++    STACK_ARG(0) = base_slot;
++    STACK_ARG(1) = size_slot;
++    STACK_ARG(2) = flags;
++    bridge_NtFreeVirtualMemory();
++}
++
++static void check_blocks(void)
++{
++    for (int i = 0; i < g_heap_block_count; i++) {
++        check(g_heap_blocks[i].size != 0, "zero-size heap metadata entry");
++        check((uint64_t)g_heap_blocks[i].addr + g_heap_blocks[i].size <= g_heap_next,
++              "heap metadata past high water");
++        if (i) {
++            uint64_t previous_end = (uint64_t)g_heap_blocks[i - 1].addr +
++                                    g_heap_blocks[i - 1].size;
++            check(previous_end <= g_heap_blocks[i].addr, "heap entries overlap or are unordered");
++            check(previous_end != g_heap_blocks[i].addr ||
++                  !g_heap_blocks[i - 1].free || !g_heap_blocks[i].free,
++                  "adjacent free entries were not coalesced");
++        }
++    }
++}
++
++int main(int argc, char **argv)
++{
++    const uint32_t base_slot = 0x30000u, size_slot = 0x30004u;
++    const uint32_t before = 0x2FFFCu, after = 0x30008u;
++    void *ram = calloc(1, g_xbox_total_ram);
++    uint32_t block;
++    if (!ram) return 2;
++    g_memory_offset = (ptrdiff_t)(uintptr_t)ram;
++    check(argc == 2, "mode required");
++    block = xbox_HeapAlloc(0x3000u, 4096u);
++    check(block != 0, "initial allocation failed");
++    BRIDGE_MEM32(base_slot) = block;
++    BRIDGE_MEM32(size_slot) = 0;
++    BRIDGE_MEM32(before) = 0x11223344u;
++    BRIDGE_MEM32(after) = 0x55667788u;
++
++    if (strcmp(argv[1], "release") == 0) {
++        release(base_slot, size_slot, MEM_RELEASE);
++        check(g_eax == 0, "release failed");
++        check(BRIDGE_MEM32(base_slot) == 0 && BRIDGE_MEM32(size_slot) == 0,
++              "guest slots were not zeroed");
++        check(BRIDGE_MEM32(before) == 0x11223344u &&
++              BRIDGE_MEM32(after) == 0x55667788u, "adjacent guest word changed");
++        check(xbox_HeapAlloc(0x3000u, 4096u) == block, "released block was not reused");
++    } else if (strcmp(argv[1], "invalid-base") == 0) {
++        BRIDGE_MEM32(base_slot) = block + 4u;
++        release(base_slot, size_slot, MEM_RELEASE);
++        check(g_eax == STATUS_INVALID_PARAMETER, "interior base accepted");
++        check(BRIDGE_MEM32(base_slot) == block + 4u, "failure changed base slot");
++        check(xbox_HeapTryFree(block) == 1, "invalid base released live block");
++        BRIDGE_MEM32(base_slot) = block;
++        release(base_slot, size_slot, MEM_RELEASE);
++        check(g_eax == STATUS_INVALID_PARAMETER, "double free accepted");
++        check(BRIDGE_MEM32(base_slot) == block, "double free changed base slot");
++    } else if (strcmp(argv[1], "size-flags") == 0) {
++        BRIDGE_MEM32(size_slot) = 4096u;
++        release(base_slot, size_slot, MEM_RELEASE);
++        check(g_eax == STATUS_INVALID_PARAMETER, "nonzero release size accepted");
++        check(BRIDGE_MEM32(size_slot) == 4096u, "bad size was mutated");
++        BRIDGE_MEM32(size_slot) = 0;
++        release(base_slot, size_slot, 0x4000u);
++        check(g_eax == STATUS_INVALID_PARAMETER, "decommit accepted");
++        release(base_slot, size_slot, MEM_RELEASE | 0x4000u);
++        check(g_eax == STATUS_INVALID_PARAMETER, "mixed flags accepted");
++        check(xbox_HeapTryFree(block) == 1, "bad size or flags released block");
++    } else if (strcmp(argv[1], "bad-slots") == 0) {
++        release(0, size_slot, MEM_RELEASE);
++        check(g_eax == STATUS_INVALID_PARAMETER, "null base slot accepted");
++        release(base_slot, (uint32_t)g_xbox_total_ram - 3u, MEM_RELEASE);
++        check(g_eax == STATUS_INVALID_PARAMETER, "out of bounds size slot accepted");
++        check(xbox_HeapTryFree(block) == 1, "bad slots released block");
++    } else if (strcmp(argv[1], "fragmentation") == 0) {
++        const uint32_t giant_size = 12593152u;
++        uint32_t giant = xbox_HeapAlloc(giant_size, 4096u);
++        uint32_t high_water = g_heap_next;
++        uint32_t tiny, later;
++        check(giant != 0, "giant allocation failed");
++        memset((void *)((uintptr_t)block + g_memory_offset), 0xA5, 0x3000u);
++        check(xbox_HeapTryFree(giant) == 1, "giant release failed");
++        tiny = xbox_HeapAlloc(16u, 4096u);
++        check(tiny == giant, "tiny request did not reuse giant block");
++        check(g_heap_next == high_water, "tiny reuse changed high water");
++        check(g_heap_blocks[1].addr == giant && g_heap_blocks[1].size == 16u &&
++              !g_heap_blocks[1].free, "tiny request consumed more than 16 bytes");
++        check(g_heap_blocks[2].addr == giant + 16u &&
++              g_heap_blocks[2].size == giant_size - 16u && g_heap_blocks[2].free,
++              "giant remainder was not retained");
++        later = xbox_HeapAlloc(1048576u, 4096u);
++        check(later > tiny && later + 1048576u <= giant + giant_size,
++              "later 1 MB request did not fit inside freed giant range");
++        check(g_heap_next == high_water, "large reuse changed high water");
++        check(xbox_HeapTryFree(tiny) == 1 && xbox_HeapTryFree(later) == 1,
++              "fragment releases failed");
++        check_blocks();
++        check(xbox_HeapAlloc(giant_size, 4096u) == giant,
++              "free fragments did not coalesce for original giant request");
++        for (uint32_t i = 0; i < 0x3000u; i++) {
++            check(*((uint8_t *)((uintptr_t)block + g_memory_offset) + i) == 0xA5,
++                  "adjacent live block was erased");
++        }
++    } else if (strcmp(argv[1], "aligned-prefix") == 0) {
++        const uint32_t span_size = 32768u;
++        uint32_t span = xbox_HeapAlloc(span_size, 4096u);
++        uint32_t aligned;
++        check(span != 0 && (span & 8191u) != 0, "test span unexpectedly aligned");
++        check(xbox_HeapTryFree(span) == 1, "aligned test release failed");
++        aligned = xbox_HeapAlloc(1024u, 8192u);
++        check((aligned & 8191u) == 0 && aligned > span &&
++              aligned + 1024u < span + span_size, "aligned allocation not inside span");
++        check(g_heap_blocks[1].addr == span &&
++              g_heap_blocks[1].size == aligned - span && g_heap_blocks[1].free,
++              "aligned prefix was lost");
++        check(g_heap_blocks[2].addr == aligned &&
++              g_heap_blocks[2].size == 1024u && !g_heap_blocks[2].free,
++              "aligned allocation metadata wrong");
++        check(g_heap_blocks[3].addr == aligned + 1024u &&
++              g_heap_blocks[3].size == span + span_size - aligned - 1024u &&
++              g_heap_blocks[3].free, "aligned suffix was lost");
++        check_blocks();
++        check(xbox_HeapTryFree(aligned) == 1, "aligned allocation release failed");
++        check_blocks();
++        check(xbox_HeapAlloc(span_size, 4096u) == span,
++              "aligned prefix/suffix failed to coalesce");
++    } else if (strcmp(argv[1], "repeated-fragments") == 0) {
++        const uint32_t span_size = 1048576u;
++        uint32_t span = xbox_HeapAlloc(span_size, 4096u);
++        uint32_t high_water = g_heap_next;
++        uint32_t pieces[128];
++        check(span != 0 && xbox_HeapTryFree(span) == 1, "fragment span release failed");
++        for (int i = 0; i < 128; i++) {
++            uint32_t requested = 16u + (uint32_t)(i % 7) * 41u;
++            uint32_t alignment = (i % 3 == 0) ? 4096u : 64u;
++            pieces[i] = xbox_HeapAlloc(requested, alignment);
++            check(pieces[i] >= span && pieces[i] + requested <= span + span_size,
++                  "fragment escaped original free span");
++            check((pieces[i] & (alignment - 1)) == 0, "fragment alignment wrong");
++        }
++        check(g_heap_next == high_water, "fragment reuse grew heap");
++        check_blocks();
++        for (int i = 1; i < 128; i += 2)
++            check(xbox_HeapTryFree(pieces[i]) == 1, "odd fragment release failed");
++        for (int i = 0; i < 128; i += 2)
++            check(xbox_HeapTryFree(pieces[i]) == 1, "even fragment release failed");
++        check_blocks();
++        check(xbox_HeapAlloc(span_size, 4096u) == span,
++              "repeated fragments did not coalesce");
++    } else if (strcmp(argv[1], "capacity-overflow") == 0) {
++        uint32_t free_start = block + 0x3000u;
++        uint32_t tail = free_start + 32768u;
++        int count = XBOX_HEAP_MAX_BLOCKS;
++        g_heap_blocks[1].addr = free_start;
++        g_heap_blocks[1].size = 32768u;
++        g_heap_blocks[1].free = 1;
++        for (int i = 2; i < count; i++) {
++            g_heap_blocks[i].addr = tail;
++            g_heap_blocks[i].size = 16u;
++            g_heap_blocks[i].free = 0;
++            tail += 16u;
++        }
++        g_heap_block_count = count;
++        g_heap_next = tail;
++        check(xbox_HeapAlloc(16u, 8192u) == 0,
++              "metadata-full split should fail without overrun");
++        check(g_heap_block_count == count && g_heap_next == tail &&
++              g_heap_blocks[1].addr == free_start &&
++              g_heap_blocks[1].size == 32768u && g_heap_blocks[1].free,
++              "metadata-full split corrupted table");
++        check(xbox_HeapAlloc(16u, 0x80000000u) == 0,
++              "large alignment overflowed bump pointer");
++        check(xbox_HeapAlloc(16u, 6u) == 0, "non-power-of-two alignment accepted");
++        check_blocks();
++    } else {
++        check(0, "unknown mode");
++    }
++    free(ram);
++    return 0;
++}
++"""
++        cls.tmp = tempfile.TemporaryDirectory()
++        cls.addClassCleanup(cls.tmp.cleanup)
++        path = pathlib.Path(cls.tmp.name)
++        src = path / "runtime_vm_free.c"
++        src.write_text(harness)
++        cls.binary = path / "runtime_vm_free"
++        result = subprocess.run(
++            [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(cls.binary)],
++            capture_output=True, text=True,
++        )
++        if result.returncode:
++            raise AssertionError(result.stderr)
++
++    def test_release_reuses_block_and_preserves_adjacent_slots(self):
++        subprocess.run([str(self.binary), "release"], check=True, capture_output=True, text=True)
++
++    def test_invalid_base_and_double_free(self):
++        subprocess.run([str(self.binary), "invalid-base"], check=True, capture_output=True, text=True)
++
++    def test_size_and_flags_validation(self):
++        subprocess.run([str(self.binary), "size-flags"], check=True, capture_output=True, text=True)
++
++    def test_slot_bounds_validation(self):
++        subprocess.run([str(self.binary), "bad-slots"], check=True, capture_output=True, text=True)
++
++    def test_giant_release_splits_and_coalesces_for_later_large_request(self):
++        env = dict(os.environ, XBOXRECOMP_HEAP_TRACE="1")
++        result = subprocess.run([str(self.binary), "fragmentation"], check=True,
++                                capture_output=True, text=True, env=env)
++        self.assertIn("reuse requested=16 block=12593152 allocated=16 free_prefix=0 free_suffix=12593136",
++                      result.stderr)
++
++    def test_aligned_reuse_retains_prefix_and_suffix(self):
++        subprocess.run([str(self.binary), "aligned-prefix"], check=True,
++                       capture_output=True, text=True)
++
++    def test_repeated_fragments_coalesce(self):
++        subprocess.run([str(self.binary), "repeated-fragments"], check=True,
++                       capture_output=True, text=True)
++
++    def test_metadata_capacity_and_alignment_overflow(self):
++        subprocess.run([str(self.binary), "capacity-overflow"], check=True,
++                       capture_output=True, text=True)
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,370 @@
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index de8f47c..38e6e37 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -330,6 +330,10 @@ RECOMP_TLS uint32_t g_ebx = 0, g_esi = 0, g_edi = 0;
+ 
+ /* SEH frame pointer bridge (see recomp_types.h for explanation) */
+ RECOMP_TLS uint32_t g_seh_ebp = 0;
++/* The flag record across function boundaries (recomp_types.h). */
++RECOMP_TLS int g_lf_ok = 0;
++RECOMP_TLS uint32_t g_lf_a = 0, g_lf_b = 0;
++RECOMP_TLS int32_t g_lf_as = 0, g_lf_bs = 0;
+ RECOMP_TLS double g_fp_stack[8];
+ RECOMP_TLS int g_fp_top = 0;
+ /* x87 control and status. The reset default masks every exception and
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+index 9184044..8536a61 100644
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -172,6 +172,14 @@ extern RECOMP_TLS int g_fp_top;
+  * Similarly, __SEH_epilog reads g_seh_ebp at entry and writes it at exit.
+  */
+ extern RECOMP_TLS uint32_t g_seh_ebp;
++
++/* Flags carried across a function boundary: the last cmp/test before a jump
++ * into a function that opens with a jcc on them (the lifter's _lf_publish).
++ * g_lf_ok = 0: unknown, the jcc is not taken. A test is recorded as its AND
++ * result against 0. */
++extern RECOMP_TLS int g_lf_ok;
++extern RECOMP_TLS uint32_t g_lf_a, g_lf_b;
++extern RECOMP_TLS int32_t g_lf_as, g_lf_bs;
+ extern RECOMP_TLS uint32_t g_ebp;
+ 
+ /* x87 control and status. Thread-local for the same reason the x87 stack
+diff --git a/tools/recomp/lifter.py b/tools/recomp/lifter.py
+index 90d63e9..6e31f98 100644
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -728,12 +728,13 @@ def _emit_cond_goto(cond_expr, jcc, desc, target, lifter):
+     if lifter and lifter._is_external_target(target):
+         # Conditional tail call: same frame bridge as the unconditional tail
+         # jmp in _lift_jmp, applied only on the taken path.
++        pub = lifter._lf_publish(target)
+         if target in lifter.manual_functions:
+-            return (f"if ({cond_expr}) {{ g_seh_ebp = g_ebp = ebp; "
++            return (f"if ({cond_expr}) {{ {pub}g_seh_ebp = g_ebp = ebp; "
+                     f"RECOMP_ITAIL(0x{target:08X}u); return; }}"
+                     f" /* {jcc}: {desc}, manual tail */")
+         name = lifter._call_target_name(target)
+-        return (f"if ({cond_expr}) {{ g_seh_ebp = g_ebp = ebp; {name}(); return; }}"
++        return (f"if ({cond_expr}) {{ {pub}g_seh_ebp = g_ebp = ebp; {name}(); return; }}"
+                 f" /* {jcc}: {desc} */")
+     return f"if ({cond_expr}) goto loc_{target:08X}; /* {jcc}: {desc} */"
+ 
+@@ -867,6 +868,11 @@ class Lifter:
+         self.func_start = 0  # Set per-function by translator
+         self.func_end = 0
+         self.needs_flags = True  # Translator disables snapshots with no consumer
++        # Flags across a function boundary (see _lf_publish): the flag state
++        # at the instruction being lifted, and the translator's probe for
++        # "this function's first branch reads the flags it was entered with".
++        self.cur_flag_state = None
++        self.lf_live_in = None
+         self.needs_cf = False  # Set per-function by translator (has adc/sbb)
+         self.publishes_ebp = False  # Set per-function: has a real frame
+         self.trace_exit_name = None  # Set per-function when traced
+@@ -1898,6 +1904,37 @@ class Lifter:
+             inside.append(t)
+         return inside
+ 
++    def _lf_publish(self, target):
++        """Flags carried into a split function.
++
++        The analysis splits a routine wherever another function jumps into
++        its middle, and the half that starts at the split point can open
++        with a jcc on flags set before it -- "test eax, eax" in the first
++        half, "je" as the second half's first instruction. Each function used
++        to start with no flags (_flags = 0), so that jcc was never taken,
++        whatever the test found (32 such entries in Gun Valkyrie).
++
++        Control leaving a function for one whose first branch reads incoming
++        flags records the last cmp/test in g_lf_*: its operands, as the jcc
++        would compare them (a test as its AND result against 0, which gives
++        the same ZF/SF/CF/OF). Another kind of flag setter marks the record
++        unknown; an unknown state here leaves the record as it came in (this
++        function may be passing on the flags it was entered with). The entry
++        jcc reads the record (lift_basic_block), and an unknown record keeps
++        the old behaviour, not taken."""
++        if not self.lf_live_in or target is None or not self.lf_live_in(target):
++            return ""
++        st = self.cur_flag_state
++        if not st or not st[0]:
++            return ""
++        setter, ops = st
++        if setter == "cmp" and len(ops) >= 2:
++            return "g_lf_ok = 1; g_lf_a = _fa; g_lf_b = _fb; g_lf_as = _fas; g_lf_bs = _fbs; "
++        if setter == "test" and len(ops) >= 2:
++            return ("g_lf_ok = 1; g_lf_a = _fa & _fb; g_lf_b = 0; "
++                    "g_lf_as = _fas & _fbs; g_lf_bs = 0; ")
++        return "g_lf_ok = 0; "
++
+     def _lift_jmp(self, insn, ops):
+         if insn.jump_target:
+             if self._is_external_target(insn.jump_target):
+@@ -1907,9 +1944,10 @@ class Lifter:
+                 # g_ebp (see the translator), and that is only current here if
+                 # the tail publishes it -- the last callee to set up a frame
+                 # left its own, now dead, in g_ebp.
++                pub = self._lf_publish(insn.jump_target)
+                 if insn.jump_target in self.manual_functions:
+                     tail = (
+-                        f"g_seh_ebp = g_ebp = ebp; "
++                        f"{pub}g_seh_ebp = g_ebp = ebp; "
+                         f"RECOMP_ITAIL(0x{insn.jump_target:08X}u); return; "
+                         f"/* manual tail jmp 0x{insn.jump_target:08X} */"
+                     )
+@@ -1921,7 +1959,7 @@ class Lifter:
+                         ]
+                     return [tail]
+                 name = self._call_target_name(insn.jump_target)
+-                tail = (f"g_seh_ebp = g_ebp = ebp; {name}(); return; "
++                tail = (f"{pub}g_seh_ebp = g_ebp = ebp; {name}(); return; "
+                         f"/* tail jmp 0x{insn.jump_target:08X} */")
+                 if self.trace_exit_name:
+                     # Tag the exit so a trace says which one was taken. A
+@@ -1967,7 +2005,8 @@ class Lifter:
+         if target:
+             if self._is_external_target(target):
+                 name = self._call_target_name(target)
+-                return [f"if (_flags /* {jcc}: {desc} */) {{ g_seh_ebp = g_ebp = ebp; {name}(); return; }}"]
++                return [f"if (_flags /* {jcc}: {desc} */) {{ {self._lf_publish(target)}"
++                        f"g_seh_ebp = g_ebp = ebp; {name}(); return; }}"]
+             return [f"if (_flags /* {jcc}: {desc} */) goto loc_{target:08X};"]
+         return [f"/* {jcc}: {desc} - no target */"]
+ 
+@@ -2971,6 +3010,23 @@ _FCMOVCC_JCC = {"fcmovb": "jb", "fcmove": "je", "fcmovbe": "jbe",
+                 "fcmovnbe": "ja", "fcmovnu": "jnp"}
+ 
+ 
++# The entry jcc of a function entered with live flags (see _lf_publish):
++# the jcc's own condition over the recorded compare. Not taken when the
++# record is unknown, as before.
++_LF_COND = {
++    "je": "g_lf_a == g_lf_b", "jz": "g_lf_a == g_lf_b",
++    "jne": "g_lf_a != g_lf_b", "jnz": "g_lf_a != g_lf_b",
++    "jb": "g_lf_a < g_lf_b", "jc": "g_lf_a < g_lf_b", "jnae": "g_lf_a < g_lf_b",
++    "jae": "g_lf_a >= g_lf_b", "jnb": "g_lf_a >= g_lf_b", "jnc": "g_lf_a >= g_lf_b",
++    "ja": "g_lf_a > g_lf_b", "jnbe": "g_lf_a > g_lf_b",
++    "jbe": "g_lf_a <= g_lf_b", "jna": "g_lf_a <= g_lf_b",
++    "jl": "g_lf_as < g_lf_bs", "jnge": "g_lf_as < g_lf_bs",
++    "jge": "g_lf_as >= g_lf_bs", "jnl": "g_lf_as >= g_lf_bs",
++    "jg": "g_lf_as > g_lf_bs", "jnle": "g_lf_as > g_lf_bs",
++    "jle": "g_lf_as <= g_lf_bs", "jng": "g_lf_as <= g_lf_bs",
++}
++
++
+ def lift_basic_block(lifter, bb, flag_state=None, cond_overrides=None,
+                      tail_stmts=None, fallback_consumers=None):
+     """
+@@ -3014,6 +3070,13 @@ def lift_basic_block(lifter, bb, flag_state=None, cond_overrides=None,
+     while i < len(insns):
+         curr = insns[i]
+ 
++        # The flags as a tail jump lifted now would leave them (_lf_publish).
++        # A cmp/test fused with its jcc is the setter for that jcc's tail.
++        if curr.mnemonic in ("cmp", "test") and len(curr.operands) >= 2:
++            lifter.cur_flag_state = (curr.mnemonic, list(curr.operands))
++        else:
++            lifter.cur_flag_state = (last_flag_setter, last_flag_ops)
++
+         # Try cmp/test + jcc pattern first (2-instruction match)
+         match = try_match_cmp_jcc(insns, i, lifter=lifter)
+         if match:
+@@ -3064,6 +3127,17 @@ def lift_basic_block(lifter, bb, flag_state=None, cond_overrides=None,
+                                  + f" /* {curr.mnemonic}, per predecessor */")
+                 i += 1
+                 continue
++            # The function's own first branch, entered with flags a caller's
++            # tail jump recorded (_lf_publish).
++            if (var is None and curr.is_cond_jump and bb.start == lifter.func_start
++                    and curr.mnemonic in _LF_COND):
++                info = COND_MAP.get(curr.mnemonic)
++                desc = (info[2] if info else curr.mnemonic) + ", flags from the jump in"
++                stmts.append(_emit_cond_goto(
++                    f"(g_lf_ok && {_LF_COND[curr.mnemonic]})", curr.mnemonic, desc,
++                    curr.jump_target, lifter))
++                i += 1
++                continue
+             if fallback_consumers is not None:
+                 fallback_consumers.append((curr.address, curr.mnemonic))
+ 
+diff --git a/tools/recomp/test_lifter_flags_across_split.py b/tools/recomp/test_lifter_flags_across_split.py
+new file mode 100644
+index 0000000..d9b05b0
+--- /dev/null
++++ b/tools/recomp/test_lifter_flags_across_split.py
+@@ -0,0 +1,103 @@
++"""Execute a jcc that opens a split function on flags set before it.
++
++The analysis splits a routine wherever another function jumps into its
++middle. The half after the split can start with a jcc whose flags the first
++half set ("test eax, eax" / split / "je"). Every function began with no
++flags, so that jcc was never taken. Gun Valkyrie had 32 such entries.
++Control leaving for such a function now records the last cmp/test
++(Lifter._lf_publish) and the entry jcc reads it.
++"""
++import pathlib
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++from . import config
++from .translator import FunctionTranslator
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++BASE = 0x10000
++
++# B: <jcc> +6; mov eax, 1; ret; mov eax, 2; ret
++def _code_b(jcc_opcode):
++    return bytes([jcc_opcode, 0x06]) + bytes.fromhex("B801000000C3B802000000C3")
++
++
++def _translate(code_a, code_b):
++    image = code_a + code_b
++    config._install(
++        [config.Section(".text", BASE, len(image), 0, len(image), True)],
++        entry_point=BASE, kernel_thunk_addr=BASE, origin="flags-across-split-test")
++    a, b = BASE, BASE + len(code_a)
++    db = {a: {"start": f"0x{a:08X}", "end": b, "_addr": a, "size": len(code_a)},
++          b: {"start": f"0x{b:08X}", "end": b + len(code_b), "_addr": b, "size": len(code_b)}}
++    ft = FunctionTranslator(image, db)
++    return ft.translate_function(b, db[b]), ft.translate_function(a, db[a]), b
++
++
++def _run(code_a, code_b, eax, ebx):
++    cc = shutil.which("cc")
++    if not cc:
++        raise unittest.SkipTest("C compiler required")
++    fb, fa, b = _translate(code_a, code_b)
++    source = (
++        '#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n'
++        '#include <stdio.h>\n'
++        'RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;\n'
++        'RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;\n'
++        'RECOMP_TLS uint32_t g_ebp, g_seh_ebp;\n'
++        'RECOMP_TLS int g_lf_ok; RECOMP_TLS uint32_t g_lf_a, g_lf_b;\n'
++        'RECOMP_TLS int32_t g_lf_as, g_lf_bs;\n'
++        'RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;\n'
++        'RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;\n'
++        'RECOMP_TLS double g_fp_stack[8]; RECOMP_TLS int g_fp_top;\n'
++        'RECOMP_TLS int g_fp_cmp; RECOMP_TLS uint16_t g_fp_control_word;\n'
++        'ptrdiff_t g_xbox_mem_offset;\n'
++        'static uint32_t memory[1024];\n'
++        f'void sub_{b:08X}(void);\n'
++        + fb + '\n' + fa +
++        '\nint main(void) {\n'
++        ' g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)memory;\n'
++        f' g_eax = {eax}u; g_ebx = {ebx}u; g_esp = 0x800;\n'
++        ' sub_00010000();\n'
++        ' printf("%u\\n", g_eax); return 0;\n}\n')
++    with tempfile.TemporaryDirectory() as tmp:
++        src = pathlib.Path(tmp) / "flags_split.c"
++        exe = pathlib.Path(tmp) / "flags_split"
++        src.write_text(source)
++        built = subprocess.run(
++            [cc, "-std=c11", "-O2", "-I", str(ROOT / "templates" / "runtime"),
++             str(src), "-o", str(exe), "-lm"], capture_output=True, text=True)
++        if built.returncode:
++            raise AssertionError(built.stderr + source)
++        ran = subprocess.run([str(exe)], check=True, capture_output=True,
++                             text=True, timeout=10)
++    return int(ran.stdout.strip())
++
++
++TEST_EAX = bytes.fromhex("85C0")     # test eax, eax
++CMP_EAX_EBX = bytes.fromhex("39D8")  # cmp eax, ebx
++JE, JNE, JL, JA = 0x74, 0x75, 0x7C, 0x77
++
++
++class FlagsAcrossSplitTest(unittest.TestCase):
++    def test_test_then_je(self):
++        self.assertEqual(_run(TEST_EAX, _code_b(JE), 0, 0), 2)
++        self.assertEqual(_run(TEST_EAX, _code_b(JE), 5, 0), 1)
++
++    def test_test_then_jne(self):
++        self.assertEqual(_run(TEST_EAX, _code_b(JNE), 5, 0), 2)
++        self.assertEqual(_run(TEST_EAX, _code_b(JNE), 0, 0), 1)
++
++    def test_cmp_then_signed_jl(self):
++        self.assertEqual(_run(CMP_EAX_EBX, _code_b(JL), 0xFFFFFFFF, 1), 2)
++        self.assertEqual(_run(CMP_EAX_EBX, _code_b(JL), 2, 1), 1)
++
++    def test_cmp_then_unsigned_ja(self):
++        self.assertEqual(_run(CMP_EAX_EBX, _code_b(JA), 0xFFFFFFFF, 1), 2)
++        self.assertEqual(_run(CMP_EAX_EBX, _code_b(JA), 1, 1), 1)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index 0d65818..fde6716 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -191,6 +191,11 @@ class FunctionTranslator:
+         self.lifter = Lifter(func_db=func_db, label_db=label_db, abi_db=abi_db,
+                              xbe_data=xbe_data, seh_prolog=seh_prolog,
+                              seh_epilog=seh_epilog)
++        # Functions whose first branch reads the flags they were entered
++        # with; the lifter records those flags on every jump into them
++        # (Lifter._lf_publish).
++        self._lf_cache = {}
++        self.lifter.lf_live_in = self._flags_live_in
+         self.owned_function_starts = set()
+         self.recovered_function_starts = set()
+         self._recovered_cfg = {}
+@@ -469,6 +474,39 @@ class FunctionTranslator:
+             return None
+         return self.xbe_data[offset:offset + size]
+ 
++    def _flags_live_in(self, target):
++        """True if the function at `target` opens, before setting or losing
++        the flags, with a jcc the lifter can feed from the flag record
++        (lifter._LF_COND). The same walk lift_basic_block does at its entry
++        block, kept to instructions it also treats as leaving flags alone."""
++        cached = self._lf_cache.get(target)
++        if cached is not None:
++            return cached
++        from .lifter import _EFLAGS_PRESERVE, _LF_COND
++        live = False
++        info = self.func_db.get(target)
++        if info is not None:
++            rec = self._recovered_cfg.get(target)
++            if rec:
++                insns = rec["instructions"]
++            else:
++                end = info.get("end") or target + info.get("size", 0)
++                end = min(end, target + 96)
++                raw = self._read_func_bytes(target, end) if end > target else None
++                insns = self.disasm.disassemble_function(raw, target, end) if raw else []
++            for insn in sorted(insns, key=lambda x: x.address):
++                m = insn.mnemonic
++                if insn.is_cond_jump:
++                    live = m in _LF_COND
++                    break
++                if m in _EFLAGS_PRESERVE or (
++                        m.startswith("f") and m not in (
++                            "fcomi", "fcomip", "fucomi", "fucomip", "fcompi", "fucompi")):
++                    continue
++                break
++        self._lf_cache[target] = live
++        return live
++
+     def _determine_calling_convention(self, func_info):
+         """Guess calling convention from function properties."""
+         name = func_info.get("name", "")
+@@ -976,7 +1014,12 @@ class FunctionTranslator:
+         # came out NaN or all zero and were never seen.
+         if fallthrough_target is not None:
+             ft_name = self.lifter._call_target_name(fallthrough_target)
+-            lines.append(f"    g_seh_ebp = g_ebp = ebp; {ft_name}(); return;"
++            # The flags as the last block leaves them, for a target that
++            # opens with a jcc on them (Lifter._lf_publish).
++            last_bb = max(blocks, key=lambda b: b.start) if blocks else None
++            self.lifter.cur_flag_state = out_state.get(last_bb.start) if last_bb else None
++            pub = self.lifter._lf_publish(fallthrough_target)
++            lines.append(f"    {pub}g_seh_ebp = g_ebp = ebp; {ft_name}(); return;"
+                          f" /* fallthrough 0x{fallthrough_target:08X} */")
+             lines.append(f"")
+ 

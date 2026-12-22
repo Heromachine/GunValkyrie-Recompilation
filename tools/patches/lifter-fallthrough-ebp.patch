@@ -1,0 +1,114 @@
+diff --git a/tools/recomp/test_lifter_fallthrough_ebp.py b/tools/recomp/test_lifter_fallthrough_ebp.py
+new file mode 100644
+index 0000000..fce7a62
+--- /dev/null
++++ b/tools/recomp/test_lifter_fallthrough_ebp.py
+@@ -0,0 +1,86 @@
++"""Execute a fall-through that carries a pointer in ebp.
++
++The disassembler splits code at any address something else targets, and a
++function that runs off its end continues into the next one as an explicit
++tail call. That call published ebp in g_seh_ebp only, while the next
++(frameless) function starts with `ebp = g_ebp`. Gun Valkyrie's software
++skinning (sub_0015FF40: load the bone palette into ebp, fall into the loop
++sub_0015FF58) then read its matrices from the stack, and the bodies of the
++character-select models came out NaN or zero.
++"""
++import pathlib
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++from . import config
++from .translator import FunctionTranslator
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++BASE = 0x10000
++
++# A: mov ebp, [esp+4]      (8B 6C 24 04), then runs off its end into
++# B: mov eax, [ebp]; ret   (8B 45 00 C3)
++CODE_A = bytes.fromhex("8B6C2404")
++CODE_B = bytes.fromhex("8B4500C3")
++
++
++def _translate_both():
++    image = CODE_A + CODE_B
++    config._install(
++        [config.Section(".text", BASE, len(image), 0, len(image), True)],
++        entry_point=BASE, kernel_thunk_addr=BASE, origin="fallthrough-ebp-test")
++    a, b = BASE, BASE + len(CODE_A)
++    db = {a: {"start": f"0x{a:08X}", "end": b, "_addr": a, "size": len(CODE_A)},
++          b: {"start": f"0x{b:08X}", "end": b + len(CODE_B), "_addr": b, "size": len(CODE_B)}}
++    ft = FunctionTranslator(image, db)
++    return ft.translate_function(b, db[b]), ft.translate_function(a, db[a])
++
++
++def _run():
++    cc = shutil.which("cc")
++    if not cc:
++        raise unittest.SkipTest("C compiler required")
++    fb, fa = _translate_both()
++    source = (
++        '#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n'
++        '#include <stdio.h>\n'
++        'RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;\n'
++        'RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;\n'
++        'RECOMP_TLS uint32_t g_ebp, g_seh_ebp;\n'
++        'RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;\n'
++        'RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;\n'
++        'RECOMP_TLS double g_fp_stack[8]; RECOMP_TLS int g_fp_top;\n'
++        'RECOMP_TLS int g_fp_cmp; RECOMP_TLS uint16_t g_fp_control_word;\n'
++        'ptrdiff_t g_xbox_mem_offset;\n'
++        'static uint32_t memory[1024];\n'
++        'void sub_00010004(void);\n'
++        + fb + '\n' + fa +
++        '\nint main(void) {\n'
++        ' g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)memory;\n'
++        ' MEM32(0x900) = 0x12345678u; MEM32(0x200) = 0xDEADBEEFu;\n'
++        ' g_ebp = 0x200;\n'
++        ' MEM32(0x804) = 0x900; g_esp = 0x800; sub_00010000();\n'
++        ' printf("%08X\\n", g_eax); return 0;\n}\n')
++    with tempfile.TemporaryDirectory() as tmp:
++        src = pathlib.Path(tmp) / "fallthrough_ebp.c"
++        exe = pathlib.Path(tmp) / "fallthrough_ebp"
++        src.write_text(source)
++        built = subprocess.run(
++            [cc, "-std=c11", "-O2", "-I", str(ROOT / "templates" / "runtime"),
++             str(src), "-o", str(exe), "-lm"], capture_output=True, text=True)
++        if built.returncode:
++            raise AssertionError(built.stderr + source)
++        ran = subprocess.run([str(exe)], check=True, capture_output=True,
++                             text=True, timeout=10)
++    return ran.stdout.strip()
++
++
++class FallthroughEbpTest(unittest.TestCase):
++    def test_next_function_sees_ebp(self):
++        self.assertEqual(_run(), "12345678")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index f464963..0d65818 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -967,9 +967,16 @@ class FunctionTranslator:
+             body_start += len(decls)
+ 
+         # Continue into the next function when control runs off the bottom.
++        # Publish ebp in g_ebp as well, as the tail jumps do: the next
++        # function is frameless and starts with `ebp = g_ebp`. With only
++        # g_seh_ebp set it got the last frame anyone published instead. Gun
++        # Valkyrie's software skinning sub_0015FF40 loads the bone palette
++        # into ebp and falls into its loop sub_0015FF58, which then read the
++        # palette from the stack: the bodies of the character-select models
++        # came out NaN or all zero and were never seen.
+         if fallthrough_target is not None:
+             ft_name = self.lifter._call_target_name(fallthrough_target)
+-            lines.append(f"    g_seh_ebp = ebp; {ft_name}(); return;"
++            lines.append(f"    g_seh_ebp = g_ebp = ebp; {ft_name}(); return;"
+                          f" /* fallthrough 0x{fallthrough_target:08X} */")
+             lines.append(f"")
+ 

@@ -1,0 +1,126 @@
+diff --git a/tools/recomp/lifter.py b/tools/recomp/lifter.py
+index a8d859f..90d63e9 100644
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -419,6 +419,22 @@ def _make_condition(jcc, flag_setter, flag_ops):
+             return f"0 /* {jcc}: unordered/NaN */", desc
+         if jcc == "jnp":
+             return f"1 /* {jcc}: ordered */", desc
++        # comiss/ucomiss clear OF, SF and AF, so the signed conditions come
++        # down to ZF alone, which is set for equal and for unordered: jg is
++        # "ordered and unequal", jle the opposite, jge/jns/jno always hold and
++        # jl/js/jo never do. Without these a cmovcc after comiss fell back to
++        # the unset _flags and never moved: Gun Valkyrie's floor and ceil
++        # (sub_0011D390/sub_0011D3B0: cvttss2si, cvtsi2ss, comiss, cmovg)
++        # truncated instead, the stage collision grid (sub_0007C300) lost up
++        # to a cell on each side, and the ground query found nothing past it.
++        if jcc in ("jg", "jnle"):
++            return f"({a} < {b} || {a} > {b})", desc
++        if jcc in ("jle", "jng"):
++            return f"!({a} < {b} || {a} > {b})", desc
++        if jcc in ("jge", "jnl", "jns", "jno"):
++            return f"1 /* {jcc} after {flag_setter}: SF = OF = 0 */", desc
++        if jcc in ("jl", "jnge", "js", "jo"):
++            return f"0 /* {jcc} after {flag_setter}: SF = OF = 0 */", desc
+         return None
+ 
+     # SF is the sign bit of the result at the OPERAND's width, not at 32 bits.
+diff --git a/tools/recomp/test_lifter_comiss_cmov.py b/tools/recomp/test_lifter_comiss_cmov.py
+new file mode 100644
+index 0000000..4ea4049
+--- /dev/null
++++ b/tools/recomp/test_lifter_comiss_cmov.py
+@@ -0,0 +1,93 @@
++"""Execute floor and ceil built on comiss + cmovg.
++
++A cmovcc after comiss with a signed condition (g, ge, l, le) had no
++condition and fell back to the unset _flags, so it never moved. Gun
++Valkyrie's floor (sub_0011D390) and ceil (sub_0011D3B0) end that way and
++truncated instead: the stage collision grid (sub_0007C300) came out up to a
++cell short on each side, and walking past the edge of it put the player back
++at the start of the stage.
++"""
++import math
++import pathlib
++import shutil
++import struct
++import subprocess
++import tempfile
++import unittest
++
++from . import config
++from .translator import FunctionTranslator
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++BASE = 0x10000
++
++# mov ecx,[esp+4]; movss xmm0,[esp+4]; sar ecx,31; cvttss2si eax,xmm0;
++# cvtsi2ss xmm1,eax; add ecx,eax; comiss xmm0,xmm1; cmovg eax,ecx; ret
++FLOOR = "8B4C2404 F30F10442404 C1F91F F30F2CC0 F30F2AC8 03C8 0F2FC1 0F4FC1 C3"
++# the same with shr ecx,31; xor ecx,1 (+1 for positive values)
++CEIL = "8B4C2404 F30F10442404 C1E91F F30F2CC0 F30F2AC8 83F101 03C8 0F2FC1 0F4FC1 C3"
++
++VALUES = [2.5, -2.5, 3.0, -3.0, 0.25, -0.25, 25.3, -15.3, 0.0]
++
++
++def _translate(code):
++    config._install(
++        [config.Section(".text", BASE, len(code), 0, len(code), True)],
++        entry_point=BASE, kernel_thunk_addr=BASE, origin="comiss-cmov-test")
++    db = {BASE: {"start": f"0x{BASE:08X}", "end": BASE + len(code),
++                 "_addr": BASE, "size": len(code)}}
++    return FunctionTranslator(code, db).translate_function(BASE, db[BASE])
++
++
++def _run(hexcode, values):
++    cc = shutil.which("cc")
++    if not cc:
++        raise unittest.SkipTest("C compiler required")
++    code = bytes.fromhex(hexcode.replace(" ", ""))
++    calls = "".join(
++        f' MEM32(0x804) = 0x{struct.unpack("<I", struct.pack("<f", v))[0]:08X}u;'
++        ' g_esp = 0x800; sub_00010000(); printf("%d\\n", (int32_t)g_eax);\n'
++        for v in values)
++    source = (
++        '#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n'
++        '#include <stdio.h>\n'
++        'RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;\n'
++        'RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;\n'
++        'RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;\n'
++        'RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;\n'
++        'RECOMP_TLS double g_fp_stack[8]; RECOMP_TLS int g_fp_top;\n'
++        'RECOMP_TLS int g_fp_cmp; RECOMP_TLS uint16_t g_fp_control_word;\n'
++        'ptrdiff_t g_xbox_mem_offset;\n'
++        'static uint32_t memory[1024];\n'
++        + _translate(code) +
++        '\nint main(void) {\n'
++        ' g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)memory;\n'
++        + calls + ' return 0;\n}\n')
++    with tempfile.TemporaryDirectory() as tmp:
++        src = pathlib.Path(tmp) / "comiss_cmov.c"
++        exe = pathlib.Path(tmp) / "comiss_cmov"
++        src.write_text(source)
++        built = subprocess.run(
++            [cc, "-std=c11", "-O2", "-I", str(ROOT / "templates" / "runtime"),
++             str(src), "-o", str(exe), "-lm"], capture_output=True, text=True)
++        if built.returncode:
++            raise AssertionError(built.stderr + source)
++        ran = subprocess.run([str(exe)], check=True, capture_output=True,
++                             text=True, timeout=10)
++    return [int(v) for v in ran.stdout.split()]
++
++
++class ComissCmovTest(unittest.TestCase):
++    def test_floor(self):
++        self.assertEqual(_run(FLOOR, VALUES),
++                         [math.floor(struct.unpack("<f", struct.pack("<f", v))[0])
++                          for v in VALUES])
++
++    def test_ceil(self):
++        self.assertEqual(_run(CEIL, VALUES),
++                         [math.ceil(struct.unpack("<f", struct.pack("<f", v))[0])
++                          for v in VALUES])
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,411 @@
+--- a/src/kernel/kernel_sync.c
++++ b/src/kernel/kernel_sync.c
+@@ -17,6 +17,7 @@
+ #include "kernel.h"
+ #include "xbox_memory_layout.h"
+ #include <stdio.h>
++#include <string.h>
+ 
+ /* ============================================================================
+  * Helper: Convert NT 100ns interval to Win32 milliseconds
+@@ -156,6 +157,139 @@ LONG __stdcall xbox_KeSetEvent(PVOID Event, LONG Increment, BOOLEAN Wait)
+     return 0;
+ }
+ 
++/* Guest KEVENTs are 16-byte, DWORD-aligned dispatcher headers, including
++ * events constructed inline by XDK code without KeInitializeEvent. The guest
++ * SignalState is authoritative: D3D clears it directly before submission.
++ * These helpers never accept a native HANDLE or maintain a shadow signal.
++ * Blocking callers must be at PASSIVE_LEVEL and hold no CPU/DPC lock needed
++ * by their producer. We deliberately do not release arbitrary lock ownership.
++ */
++static volatile LONG *xbox_guest_event_state(PVOID Event, unsigned char *type)
++{
++    uintptr_t host = (uintptr_t)Event;
++    uintptr_t offset = (uintptr_t)xbox_GetMemoryOffset();
++    uintptr_t va;
++    volatile unsigned char *header;
++
++    if (!Event || host < offset)
++        return NULL;
++    va = host - offset;
++    if ((va & 3u) || va > UINTPTR_MAX - 15u ||
++        !xbox_IsXboxAddress(va) || !xbox_IsXboxAddress(va + 15u))
++        return NULL;
++    header = (volatile unsigned char *)Event;
++    if (header[0] > 1 || header[2] != 4)
++        return NULL;
++    *type = header[0];
++    return (volatile LONG *)(header + 4);
++}
++
++/* KeSetEvent on a notification event releases every thread waiting at that
++ * moment, even if one of them clears the event again before the others run.
++ * Waiters here poll SignalState, so a waiter that had not polled yet missed
++ * the set entirely. D3D's BlockUntilVerticalBlank clears its event and
++ * waits; Gun Valkyrie's two CRI vblank threads share it, and each loses the
++ * vblanks the other consumed and cleared first: the ADX decoder ran 30-57
++ * times a second instead of 60, and its sound flapped under load. Each set
++ * now bumps a per-event count, and a notification-event waiter also returns
++ * once the count moves past what it saw on entry. */
++#define GUEST_EVENT_SETS 1024
++static struct {
++    volatile LONG key;      /* event guest VA | 1, 0 = free */
++    volatile LONG sets;
++} g_guest_event_sets[GUEST_EVENT_SETS];
++
++static volatile LONG *guest_event_sets(PVOID Event)
++{
++    uint32_t va = (uint32_t)((uintptr_t)Event - (uintptr_t)xbox_GetMemoryOffset());
++    LONG key = (LONG)(va | 1u);   /* events are DWORD aligned: never 0 */
++    unsigned h = (unsigned)((va >> 2) * 2654435761u) % GUEST_EVENT_SETS;
++    for (unsigned i = 0; i < GUEST_EVENT_SETS; i++) {
++        unsigned s = (h + i) % GUEST_EVENT_SETS;
++        LONG k = g_guest_event_sets[s].key;
++        if (k == key)
++            return &g_guest_event_sets[s].sets;
++        if (k == 0 && InterlockedCompareExchange(&g_guest_event_sets[s].key, key, 0) == 0)
++            return &g_guest_event_sets[s].sets;
++        if (g_guest_event_sets[s].key == key)
++            return &g_guest_event_sets[s].sets;
++    }
++    return NULL;   /* table full: plain SignalState polling */
++}
++
++LONG __stdcall xbox_KeSetGuestEvent(PVOID Event)
++{
++    unsigned char type;
++    volatile LONG *state = xbox_guest_event_state(Event, &type);
++    volatile LONG *sets;
++    LONG previous;
++    if (!state) {
++        fprintf(stderr, "[KERNEL] KeSetGuestEvent: invalid/unsupported dispatcher event %p\n", Event);
++        return 0;
++    }
++    previous = InterlockedExchange(state, 1);
++    if (type == 0 && (sets = guest_event_sets(Event)) != NULL)
++        InterlockedIncrement(sets);
++    return previous;
++}
++
++NTSTATUS __stdcall xbox_KeWaitForGuestEvent(
++    PVOID Object, BOOLEAN Alertable, PLARGE_INTEGER Timeout)
++{
++    unsigned char type;
++    volatile LONG *state = xbox_guest_event_state(Object, &type);
++    LONGLONG interval = 0;
++    ULONGLONG deadline = 0;
++    int relative = 0;
++
++    if (!state)
++        return STATUS_INVALID_PARAMETER;
++    volatile LONG *sets = type == 0 ? guest_event_sets(Object) : NULL;
++    LONG sets_seen = sets ? InterlockedCompareExchange(sets, 0, 0) : 0;
++    if (Timeout) {
++        uintptr_t host = (uintptr_t)Timeout;
++        uintptr_t offset = (uintptr_t)xbox_GetMemoryOffset();
++        uintptr_t va = host - offset;
++        if (host < offset || va > UINTPTR_MAX - 7u ||
++            !xbox_IsXboxAddress(va) || !xbox_IsXboxAddress(va + 7u))
++            return STATUS_INVALID_PARAMETER;
++        /* Guest LARGE_INTEGER needs only DWORD alignment; copy its bytes. */
++        memcpy(&interval, Timeout, sizeof(interval));
++        if (interval < 0) {
++            /* Avoid negating INT64_MIN and retain a single monotonic deadline.
++             * Round up sub-ms waits instead of expiring them immediately. */
++            ULONGLONG ticks = (ULONGLONG)(-(interval + 1)) + 1;
++            deadline = GetTickCount64() + (ticks + 9999u) / 10000u;
++            relative = 1;
++        }
++    }
++
++    for (;;) {
++        LONG value = InterlockedCompareExchange(state, 0, 0);
++        if (value > 0 && (type == 0 ||
++                InterlockedCompareExchange(state, 0, value) == value))
++            return STATUS_SUCCESS;
++        if (sets && InterlockedCompareExchange(sets, 0, 0) != sets_seen)
++            return STATUS_SUCCESS;   /* set, then cleared before this poll */
++        if (Timeout) {
++            if (interval == 0)
++                return STATUS_TIMEOUT;
++            if (relative) {
++                if (GetTickCount64() >= deadline)
++                    return STATUS_TIMEOUT;
++            } else {
++                LARGE_INTEGER now;
++                GetSystemTimeAsFileTime((LPFILETIME)&now);
++                if (now.QuadPart >= interval)
++                    return STATUS_TIMEOUT;
++            }
++        }
++        /* Bounded polling also notices guest direct SignalState stores. */
++        if (SleepEx(1, Alertable) == WAIT_IO_COMPLETION)
++            return (NTSTATUS)0x000000C0L; /* STATUS_USER_APC */
++    }
++}
++
+ /* ============================================================================
+  * Semaphores
+  * ============================================================================ */
+--- a/src/kernel/kernel.h
++++ b/src/kernel/kernel.h
+@@ -745,6 +745,10 @@
+ NTSTATUS __stdcall xbox_NtClearEvent(HANDLE EventHandle);
+ NTSTATUS __stdcall xbox_NtCreateMutant(PHANDLE MutantHandle, PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, BOOLEAN InitialOwner);
+ NTSTATUS __stdcall xbox_NtReleaseMutant(HANDLE MutantHandle, PLONG PreviousCount);
++
++/* Guest KEVENT header APIs; blocking waits require PASSIVE_LEVEL/no producer lock. */
++LONG     __stdcall xbox_KeSetGuestEvent(PVOID Event);
++NTSTATUS __stdcall xbox_KeWaitForGuestEvent(PVOID Object, BOOLEAN Alertable, PLARGE_INTEGER Timeout);
+ 
+ LONG     __stdcall xbox_KeSetEvent(PVOID Event, LONG Increment, BOOLEAN Wait);
+ NTSTATUS __stdcall xbox_KeWaitForSingleObject(PVOID Object, ULONG WaitReason, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout);
+--- /dev/null
++++ b/tools/recomp/test_runtime_guest_events.py
+@@ -0,0 +1,170 @@
++"""Compile production guest KEVENT helpers and exercise real concurrent waits.
++
++The native harness supplies Win32 atomics/time/sleep with pthread equivalents;
++all validation, SignalState behavior and deadline logic come from kernel_sync.c.
++"""
++import pathlib
++import re
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++
++class RuntimeGuestEventsTest(unittest.TestCase):
++    def test_production_helpers(self):
++        cc = shutil.which('cc')
++        if not cc:
++            self.skipTest('C compiler required')
++        source = (ROOT / 'src/kernel/kernel_sync.c').read_text()
++        functions = []
++        for pattern in [
++            r'^static volatile LONG \*xbox_guest_event_state\(.*?^\}',
++            r'^#define GUEST_EVENT_SETS .*?^static volatile LONG \*guest_event_sets\(.*?^\}',
++            r'^LONG __stdcall xbox_KeSetGuestEvent\(.*?^\}',
++            r'^NTSTATUS __stdcall xbox_KeWaitForGuestEvent\(.*?^\}',
++        ]:
++            match = re.search(pattern, source, re.M | re.S)
++            self.assertIsNotNone(match, pattern)
++            functions.append(match.group(0))
++        harness = r'''
++#define _POSIX_C_SOURCE 200809L
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stddef.h>
++#define __stdcall
++#define STATUS_SUCCESS 0
++#define STATUS_TIMEOUT 0x102
++#define STATUS_USER_APC 0xc0
++#define STATUS_INVALID_PARAMETER ((int32_t)0xc000000d)
++#define WAIT_IO_COMPLETION 0xc0
++#define TRUE 1
++#define FALSE 0
++typedef void *PVOID;
++typedef int32_t LONG,NTSTATUS;
++typedef int64_t LONGLONG;
++typedef uint64_t ULONGLONG;
++typedef uint32_t DWORD;
++typedef unsigned char BOOLEAN;
++typedef union { LONGLONG QuadPart; } LARGE_INTEGER,*PLARGE_INTEGER;
++typedef LARGE_INTEGER *LPFILETIME;
++static _Alignas(16) unsigned char ram[4096];
++static _Atomic unsigned sleeps;
++static _Atomic unsigned waiting_sleeps;
++static _Thread_local int is_waiter;
++static _Thread_local int apc_pending;
++static ptrdiff_t xbox_GetMemoryOffset(void) { return (ptrdiff_t)(uintptr_t)ram - 0x10000; }
++static int xbox_IsXboxAddress(uintptr_t a) { return a >= 0x10000 && a < 0x11000; }
++static LONG InterlockedExchange(volatile LONG *p,LONG v) { return __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST); }
++static LONG InterlockedIncrement(volatile LONG *p) { return __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST); }
++static LONG InterlockedCompareExchange(volatile LONG *p,LONG v,LONG c) {
++    __atomic_compare_exchange_n(p,&c,v,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST); return c;
++}
++static ULONGLONG GetTickCount64(void) {
++    struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (ULONGLONG)t.tv_sec*1000+t.tv_nsec/1000000;
++}
++static void GetSystemTimeAsFileTime(LPFILETIME t) {
++    struct timespec n; clock_gettime(CLOCK_REALTIME,&n);
++    t->QuadPart=((LONGLONG)n.tv_sec+11644473600LL)*10000000+n.tv_nsec/100;
++}
++static DWORD SleepEx(DWORD ms,BOOLEAN alertable) {
++    atomic_fetch_add(&sleeps,1);
++    if (is_waiter) atomic_fetch_add(&waiting_sleeps,1);
++    if(alertable && apc_pending) { apc_pending=0; return WAIT_IO_COMPLETION; }
++    struct timespec t={ms/1000,(ms%1000)*1000000L}; nanosleep(&t,NULL); return 0;
++}
++''' + '\n'.join(functions) + r'''
++static void check(int yes,const char *message) { if(!yes) { fprintf(stderr,"FAIL: %s\n",message); exit(1); } }
++static LONG *event(void) { return (LONG *)(ram+64); }
++static LARGE_INTEGER *timeout(void) { return (LARGE_INTEGER *)(ram+128); }
++static void init(unsigned type,LONG state) {
++    memset(ram,0xa5,sizeof(ram)); unsigned char *e=(unsigned char *)event();
++    e[0]=type; e[1]=0; e[2]=4; e[3]=0;
++    event()[1]=state; event()[2]=0x10048; event()[3]=0x10048;
++    timeout()->QuadPart=0; atomic_store(&sleeps,0); atomic_store(&waiting_sleeps,0);
++}
++static void canaries(void) {
++    check(event()[-1]==(LONG)0xa5a5a5a5,"prefix canary");
++    check(event()[4]==(LONG)0xa5a5a5a5,"suffix canary");
++    check(((unsigned char *)event())[2]==4 && event()[2]==0x10048 && event()[3]==0x10048,"size/list preserved");
++}
++struct waiter { NTSTATUS status; int finite; int alertable; int apc; };
++static void *wait_thread(void *p) {
++    struct waiter *w=p; apc_pending=w->apc; is_waiter=1;
++    w->status=xbox_KeWaitForGuestEvent(event(),w->alertable,w->finite?timeout():NULL); return NULL;
++}
++int main(void) {
++    pthread_t t1,t2; struct waiter a={0},b={0}; ULONGLONG start;
++    init(0,1);
++    check(xbox_KeWaitForGuestEvent(event(),0,timeout())==0,"manual wait1");
++    check(xbox_KeWaitForGuestEvent(event(),0,timeout())==0 && event()[1]==1,"manual persists");
++    check(xbox_KeSetGuestEvent(event())==1,"set previous signaled");
++    InterlockedExchange(event()+1,-7);
++    check(xbox_KeSetGuestEvent(event())==-7 && event()[1]==1,"set returns exact previous state"); canaries();
++    init(1,1);
++    check(xbox_KeWaitForGuestEvent(event(),0,timeout())==0 && event()[1]==0,"auto consumes");
++    check(xbox_KeWaitForGuestEvent(event(),0,timeout())==STATUS_TIMEOUT,"auto no second signal"); canaries();
++    init(0,0); start=GetTickCount64();
++    check(xbox_KeWaitForGuestEvent(event(),0,timeout())==STATUS_TIMEOUT,"zero timeout");
++    check(atomic_load(&sleeps)==0,"zero never sleeps");
++    timeout()->QuadPart=-200000;
++    check(xbox_KeWaitForGuestEvent(event(),0,timeout())==STATUS_TIMEOUT,"relative timeout");
++    check(GetTickCount64()-start>=20 && GetTickCount64()-start<1000,"relative deadline");
++    GetSystemTimeAsFileTime(timeout()); timeout()->QuadPart-=10000;
++    check(xbox_KeWaitForGuestEvent(event(),0,timeout())==STATUS_TIMEOUT,"expired absolute");
++    GetSystemTimeAsFileTime(timeout()); timeout()->QuadPart+=150000; start=GetTickCount64();
++    check(xbox_KeWaitForGuestEvent(event(),0,timeout())==STATUS_TIMEOUT,"future absolute");
++    check(GetTickCount64()-start>=14,"absolute deadline"); canaries();
++    init(0,0); start=GetTickCount64(); a=(struct waiter){0};
++    check(!pthread_create(&t1,NULL,wait_thread,&a),"create infinite waiter");
++    while(!atomic_load(&waiting_sleeps)) SleepEx(1,0);
++    SleepEx(20,0); check(xbox_KeSetGuestEvent(event())==0,"delayed set previous clear");
++    pthread_join(t1,NULL); check(a.status==0 && GetTickCount64()-start>=20,"blocked infinite wait wakes"); canaries();
++    init(0,0); a=(struct waiter){0}; pthread_create(&t1,NULL,wait_thread,&a);
++    SleepEx(10,0); InterlockedExchange(event()+1,1); pthread_join(t1,NULL);
++    check(a.status==0,"direct guest state write wakes"); canaries();
++    /* Set and cleared again before the waiter polls (D3D's
++     * BlockUntilVerticalBlank clears its event; a second waiter used to
++     * miss every vblank the first consumed). */
++    init(0,0); timeout()->QuadPart=-2000000; a=(struct waiter){.finite=1};
++    pthread_create(&t1,NULL,wait_thread,&a);
++    while(!atomic_load(&waiting_sleeps)) SleepEx(1,0);
++    xbox_KeSetGuestEvent(event()); InterlockedExchange(event()+1,0); pthread_join(t1,NULL);
++    check(a.status==0,"notification set then cleared still releases a waiter"); canaries();
++    init(1,0); timeout()->QuadPart=-700000; a=(struct waiter){.finite=1}; b=a;
++    pthread_create(&t1,NULL,wait_thread,&a); pthread_create(&t2,NULL,wait_thread,&b);
++    SleepEx(15,0); xbox_KeSetGuestEvent(event()); pthread_join(t1,NULL); pthread_join(t2,NULL);
++    check((a.status==0 && b.status==STATUS_TIMEOUT)||(b.status==0 && a.status==STATUS_TIMEOUT),"exactly one concurrent auto consumer"); canaries();
++    init(0,0); apc_pending=1;
++    check(xbox_KeWaitForGuestEvent(event(),1,NULL)==STATUS_USER_APC && event()[1]==0,"alertable completion preserves state");
++    ((unsigned char *)event())[0]=2;
++    check(xbox_KeWaitForGuestEvent(event(),0,NULL)==STATUS_INVALID_PARAMETER,"unsupported object");
++    check(xbox_KeSetGuestEvent(event())==0 && event()[1]==0,"invalid setter no mutation");
++    init(0,0); ((unsigned char *)event())[2]=3;
++    check(xbox_KeWaitForGuestEvent(event(),0,NULL)==STATUS_INVALID_PARAMETER,"invalid size");
++    init(0,0);
++    check(xbox_KeWaitForGuestEvent(ram+65,0,NULL)==STATUS_INVALID_PARAMETER,"misalignment");
++    check(xbox_KeSetGuestEvent(ram+65)==0 && event()[1]==0,"misaligned setter no mutation");
++    check(xbox_KeWaitForGuestEvent(ram+4092,0,NULL)==STATUS_INVALID_PARAMETER,"range crosses end");
++    check(xbox_KeSetGuestEvent(ram+4092)==0,"out-of-range setter");
++    check(xbox_KeWaitForGuestEvent((void *)((uintptr_t)ram-4),0,NULL)==STATUS_INVALID_PARAMETER,"range below start");
++    check(xbox_KeWaitForGuestEvent(NULL,0,NULL)==STATUS_INVALID_PARAMETER,"null event");
++    check(xbox_KeWaitForGuestEvent(event(),0,(void *)(ram+4092))==STATUS_INVALID_PARAMETER,"timeout range crosses end");
++    canaries(); puts("guest event production helpers: all checks passed"); return 0;
++}
++'''
++        with tempfile.TemporaryDirectory() as directory:
++            src = pathlib.Path(directory) / 'events.c'
++            exe = pathlib.Path(directory) / 'events'
++            src.write_text(harness)
++            subprocess.run([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread', str(src), '-o', str(exe)], check=True)
++            subprocess.run([str(exe)], check=True, timeout=5)
++
++if __name__ == '__main__':
++    unittest.main()
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -1104,7 +1104,26 @@
+     uint32_t increment = STACK_ARG(1);
+     uint32_t wait = STACK_ARG(2);
+ 
+-    g_eax = (uint32_t)xbox_KeSetEvent(XBOX_TO_NATIVE(event_ptr), increment, (BOOLEAN)wait);
++    /* Ke APIs receive embedded Xbox dispatcher objects, not NT handles. */
++    (void)increment;
++    (void)wait;
++    g_eax = (uint32_t)xbox_KeSetGuestEvent(XBOX_TO_NATIVE(event_ptr));
++    if (getenv("GV_TRACE_WAITS")) {
++        static volatile LONG count;
++        LONG n = InterlockedIncrement(&count);
++        if (n <= 32 || (n & (n - 1)) == 0) {
++            DWORD native_error = GetLastError();
++            fprintf(stderr, "[GVSET] n=%ld event=%08X previous=%08X last_winerr=%u caller=%08X",
++                    (long)n, event_ptr, g_eax, (unsigned)native_error,
++                    BRIDGE_MEM32(g_esp - 4));
++            if (xbox_IsXboxAddress(event_ptr) && xbox_IsXboxAddress((uintptr_t)event_ptr + 15)) {
++                const uint32_t *words = (const uint32_t *)XBOX_TO_NATIVE(event_ptr);
++                fprintf(stderr, " header=%08X/%08X/%08X/%08X",
++                        words[0], words[1], words[2], words[3]);
++            }
++            fprintf(stderr, "\n");
++        }
++    }
+ }
+ 
+ /* ── KeWaitForSingleObject (ordinal 159) ─────────────────── */
+@@ -1116,9 +1135,41 @@
+     uint32_t alertable = STACK_ARG(3);
+     uint32_t timeout_ptr = STACK_ARG(4);
+ 
+-    g_eax = (uint32_t)xbox_KeWaitForSingleObject(
+-        XBOX_TO_NATIVE(object), wait_reason, wait_mode,
+-        (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
++    if (getenv("GV_TRACE_WAITS")) {
++        static volatile LONG entries;
++        LONG n = InterlockedIncrement(&entries);
++        if (n <= 12 || (n & (n - 1)) == 0) {
++            fprintf(stderr, "[GVWAIT ENTER] n=%ld object=%08X reason=%u mode=%u alert=%u timeout=%08X caller=%08X esp=%08X",
++                    (long)n, object, wait_reason, wait_mode, alertable,
++                    timeout_ptr, BRIDGE_MEM32(g_esp - 4), g_esp);
++            if (xbox_IsXboxAddress(object) && xbox_IsXboxAddress((uintptr_t)object + 15)) {
++                const uint32_t *words = (const uint32_t *)XBOX_TO_NATIVE(object);
++                fprintf(stderr, " header=%08X/%08X/%08X/%08X",
++                        words[0], words[1], words[2], words[3]);
++            }
++            fprintf(stderr, "\n");
++        }
++    }
++    g_eax = (uint32_t)xbox_KeWaitForGuestEvent(
++        XBOX_TO_NATIVE(object), (BOOLEAN)alertable,
++        XBOX_TO_NATIVE(timeout_ptr));
++    /* Opt-in Gun Valkyrie dispatcher-object investigation; no wait override. */
++    if (getenv("GV_TRACE_WAITS")) {
++        static volatile LONG count;
++        LONG n = InterlockedIncrement(&count);
++        if (n <= 12 || (n & (n - 1)) == 0) {
++            DWORD native_error = GetLastError();
++            fprintf(stderr, "[GVWAIT] n=%ld object=%08X reason=%u mode=%u alert=%u timeout=%08X status=%08X last_winerr=%u caller=%08X",
++                    (long)n, object, wait_reason, wait_mode, alertable,
++                    timeout_ptr, g_eax, (unsigned)native_error, BRIDGE_MEM32(g_esp - 4));
++            if (xbox_IsXboxAddress(object) && xbox_IsXboxAddress((uintptr_t)object + 15)) {
++                const uint32_t *words = (const uint32_t *)XBOX_TO_NATIVE(object);
++                fprintf(stderr, " header=%08X/%08X/%08X/%08X",
++                        words[0], words[1], words[2], words[3]);
++            }
++            fprintf(stderr, "\n");
++        }
++    }
+ }
+ 
+ static HANDLE bridge_resolve_handle(uint32_t token);

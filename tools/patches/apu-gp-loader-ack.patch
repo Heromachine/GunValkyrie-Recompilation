@@ -1,0 +1,125 @@
+diff --git a/src/apu/apu_dsp.c b/src/apu/apu_dsp.c
+index ff71f3c..dad6c12 100644
+--- a/src/apu/apu_dsp.c
++++ b/src/apu/apu_dsp.c
+@@ -24,6 +24,9 @@
+ 
+ #include "apu_state.h"
+ #include "fpconv.h"
++#ifdef XBOXRECOMP_HAVE_DSP56300
++#include "apu_gp_ep.h"
++#endif
+ 
+ void mcpx_apu_dsp_init(MCPXAPUState *d)
+ {
+@@ -39,6 +42,12 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
+     d->gp.realtime = false;
+     d->ep.realtime = false;
+ 
++#ifdef XBOXRECOMP_HAVE_DSP56300
++    /* The title's own GP/EP programs on the dsp56300 JIT (apu_gp_ep.c);
++     * the passthrough below remains for XBOXRECOMP_APU_DSP=0. */
++    if (mcpx_apu_gp_ep_init(d))
++        return;
++#endif
+     fprintf(stderr, "[APU] DSP GP/EP initialized (STUBBED - passthrough mode)\n");
+ }
+ 
+@@ -49,9 +58,47 @@ void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
+     (void)d;
+ }
+ 
++/* Acknowledge GP loader commands. DirectSound's effects-image download
++ * (XDK DSOUND, Gun Valkyrie sub_001924C9) copies the image into GP scratch,
++ * writes a command word at scratch+0x810 (3 = load the image; sub_00192665
++ * writes 2 to update parameters) and spins until the DSP's resident loader
++ * clears it. With the GP stubbed nothing ever cleared it, so the title's
++ * sound thread hung inside DownloadEffectsImage and its first sound-bank
++ * request blocked "Now loading" forever. Clear the word as the loader would;
++ * the effects themselves still don't run (passthrough below). Scratch is
++ * mapped by the scatter-gather table at NV_PAPU_GPSADDR: 8-byte entries,
++ * physical page address first. */
++static void mcpx_apu_gp_ack_loader(MCPXAPUState *d)
++{
++    uint32_t table = d->regs[NV_PAPU_GPSADDR];
++    uint32_t page0, cmd;
++    static unsigned acked;
++
++    if (!table || !d->regs[NV_PAPU_GPSMAXSGE])
++        return;
++    page0 = ldl_le_phys(address_space_memory, table) & ~0xFFFu;
++    if (!page0)
++        return;
++    cmd = ldl_le_phys(address_space_memory, page0 + 0x810);
++    if (!cmd)
++        return;
++    if (acked++ < 8)
++        fprintf(stderr, "[APU] GP loader command %u at scratch phys 0x%08X+0x810 "
++                "acknowledged (DSP stubbed)\n", cmd, page0);
++    stl_le_phys(address_space_memory, page0 + 0x810, 0);
++}
++
+ void mcpx_apu_dsp_frame(MCPXAPUState *d,
+                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+ {
++#ifdef XBOXRECOMP_HAVE_DSP56300
++    if (mcpx_apu_gp_ep_enabled()) {
++        mcpx_apu_gp_ep_frame(d, mixbins);
++        return;
++    }
++#endif
++    mcpx_apu_gp_ack_loader(d);
++
+     /* Bypass DSP: take mixbin 0 (front-left) and mixbin 1 (front-right)
+      * and write them directly to the monitor frame buffer as the final
+      * EP output.
+@@ -92,11 +139,47 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
+         }
+     }
+ 
++    /* XDK DSOUND's mixbins: 0/1 front L/R, 2 centre, 3 LFE, 4/5 back L/R,
++     * 6-9 crosstalk front L/R and back L/R (the 3D/HRTF voices' submixes,
++     * which the GP's crosstalk effect folds into the front pair), 10 I3DL2
++     * reverb send. With the GP stubbed, only 0/1 reached the output, so
++     * every 3D sound (Gun Valkyrie's footsteps, jetpack, enemies) was mixed
++     * and then dropped. Fold the speaker and crosstalk bins into stereo the
++     * way a plain downmix would; the effects themselves (crosstalk
++     * filtering, reverb) still don't run. XBOXRECOMP_APU_DOWNMIX=0 restores
++     * front-only output. */
++    static int downmix = -1;
++    if (downmix < 0) {
++        const char *e = getenv("XBOXRECOMP_APU_DOWNMIX");
++        downmix = !(e && e[0] == '0');
++    }
++
++    /* Levels the real GP program gives each path, measured in xemu with
++     * Gun Valkyrie's own DSP code running (2026-10-19, ~19 min of play,
++     * VP mixbins in vs EP stereo out). The GP passes front bins 0/1 through
++     * at unity and copies them at -6 dB to back bins 4/5, which the stereo
++     * downmix folds in at 0.707: 2D voices and music end 1 + 0.5 * 0.707 =
++     * +2.6 dB. The crosstalk filter puts the 3D bins (6-9) at about +1 dB.
++     * The GP does not undo the 6 dB submix headroom. Reverb (bin 10) is
++     * still not run. XBOXRECOMP_APU_GP_LEVELS=0 leaves both at unity. */
++    static int gp_levels = -1;
++    if (gp_levels < 0) {
++        const char *e = getenv("XBOXRECOMP_APU_GP_LEVELS");
++        gp_levels = !(e && e[0] == '0');
++    }
++    const float front = gp_levels ? 1.354f : 1.0f;
++    const float xtalk = gp_levels ? 1.122f : 1.0f;
++
+     if (d->monitor.point != MCPX_APU_DEBUG_MON_VP) {
+         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+             /* Clamp to [-1, 1] range */
+-            float left = mixbins[0][i];
+-            float right = mixbins[1][i];
++            float left = front * mixbins[0][i];
++            float right = front * mixbins[1][i];
++            if (downmix) {
++                float c = 0.7071f * mixbins[2][i];
++                left += c + mixbins[4][i] + xtalk * (mixbins[6][i] + mixbins[8][i]);
++                right += c + mixbins[5][i] + xtalk * (mixbins[7][i] + mixbins[9][i]);
++            }
+             if (left > 1.0f) left = 1.0f;
+             if (left < -1.0f) left = -1.0f;
+             if (right > 1.0f) right = 1.0f;

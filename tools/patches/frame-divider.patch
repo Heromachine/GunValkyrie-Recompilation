@@ -1,0 +1,72 @@
+diff --git a/src/d3d/d3d8_device.c b/src/d3d/d3d8_device.c
+index 15e3f9b..2fbb2e0 100644
+--- a/src/d3d/d3d8_device.c
++++ b/src/d3d/d3d8_device.c
+@@ -120,6 +120,14 @@ void d3d8_PresentFrame(void)
+         DispatchMessageA(&msg);
+     }
+ 
++    {
++        /* Frame divider (nv2a_core.c): a frame it does not show is paced
++         * but not presented. */
++        extern int nv2a_frame_divider_step(void);
++        if (nv2a_frame_divider_step())
++            return;
++    }
++
+     /* Frame dump: write the back buffer to a .ppm before presenting.
+      *
+      * Set XBOXRECOMP_FRAMEDUMP to a frame number (or a comma-free list is not
+diff --git a/src/nv2a/nv2a_core.c b/src/nv2a/nv2a_core.c
+index 8189411..f156232 100644
+--- a/src/nv2a/nv2a_core.c
++++ b/src/nv2a/nv2a_core.c
+@@ -2388,3 +2388,30 @@ NV2AState *nv2a_init_standalone(uint8_t *vram_ptr, uint32_t vram_size,
+ 
+     return d;
+ }
++
++/* ============================================================
++ * Frame divider: a 30 fps mode for a title that runs at 60
++ * ============================================================
++ * nv2a_set_frame_divider(2) shows every other frame. Every flip still waits
++ * for its vblank (nv2a_flip_wait_vblank), so the title's own timing and game
++ * speed are untouched; a frame that will not be shown skips its draws
++ * (pgraph_d3d11 submit_vertices) and its present. Clears and state still
++ * run. d3d8_PresentFrame calls nv2a_frame_divider_step() once per
++ * FLIP_STALL, after the frame's draws are flushed: it says whether that
++ * frame is shown and decides the next one. */
++static volatile LONG g_frame_divider = 1;
++static unsigned g_frame_seq;
++int g_nv2a_skip_frame;          /* the frame being drawn will not be shown */
++
++void nv2a_set_frame_divider(int n)
++{
++    InterlockedExchange(&g_frame_divider, n == 2 ? 2 : 1);
++}
++
++int nv2a_frame_divider_step(void)
++{
++    int skip = g_nv2a_skip_frame;
++    g_frame_seq++;
++    g_nv2a_skip_frame = g_frame_divider == 2 && (g_frame_seq & 1);
++    return skip;
++}
+diff --git a/src/nv2a/nv2a_pgraph_d3d11.c b/src/nv2a/nv2a_pgraph_d3d11.c
+index 3b6b2a3..e6e909e 100644
+--- a/src/nv2a/nv2a_pgraph_d3d11.c
++++ b/src/nv2a/nv2a_pgraph_d3d11.c
+@@ -3948,10 +3948,12 @@ static void submit_array_runs(uint32_t count)
+     g_pg.batch.run_total -= count;
+ }
+ 
++extern int g_nv2a_skip_frame;   /* nv2a_core.c: this frame is not shown */
++
+ static void submit_vertices(const uint8_t *base, uint32_t num_verts,
+                             const uint32_t byte_offset[16], uint32_t stride_bytes)
+ {
+-    if (num_verts < 3)
++    if (num_verts < 3 || g_nv2a_skip_frame)
+         return;
+     int actual_prim_type = g_pg.d3d_prim_type;
+     uint32_t out_vert_count = num_verts;

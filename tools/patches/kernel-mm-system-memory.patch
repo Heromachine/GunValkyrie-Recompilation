@@ -1,0 +1,57 @@
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -819,6 +819,45 @@
+     g_eax = 0;
+ }
+ 
++/* ── MmAllocateSystemMemory (ordinal 167) ─────────────────
++ * PVOID MmAllocateSystemMemory(SIZE_T NumberOfBytes, ULONG Protect)
++ *
++ * Page-granular kernel memory. Unbridged, it returned NULL: XAPI's CopyFile
++ * (Gun Valkyrie sub_0013A486, its 64 KB copy buffer) then failed every copy
++ * to the z: cache, and the attract demo crashed after one (Resume95). Served
++ * zeroed from the contiguous window, like the other Mm allocators.
++ */
++static void bridge_MmAllocateSystemMemory(void)
++{
++    uint32_t size = STACK_ARG(0);
++    uint32_t xbox_va = size ? xbox_ContigAlloc(size, 4096) : 0;
++
++    if (xbox_va)
++        memset((void *)((uintptr_t)xbox_va + g_xbox_mem_offset), 0, size);
++    if (g_kernel_call_count <= 100 || !xbox_va) {
++        fprintf(stderr, "  [KERNEL] MmAllocateSystemMemory: size=%u -> Xbox VA 0x%08X\n",
++                size, xbox_va);
++        fflush(stderr);
++    }
++    g_eax = xbox_va;
++}
++
++/* ── MmFreeSystemMemory (ordinal 172) ─────────────────────
++ * ULONG MmFreeSystemMemory(PVOID BaseAddress, SIZE_T NumberOfBytes)
++ * Returns the number of pages freed.
++ */
++static void bridge_MmFreeSystemMemory(void)
++{
++    uint32_t addr = STACK_ARG(0);
++    uint32_t size = STACK_ARG(1);
++
++    if (xbox_IsContigAddress(addr))
++        xbox_ContigFree(addr);
++    else if (addr)
++        xbox_HeapFree(addr);
++    g_eax = (size + 4095) / 4096;
++}
++
+ /* ── NtAllocateVirtualMemory (ordinal 184) ────────────────
+  * NTSTATUS NtAllocateVirtualMemory(PVOID *BaseAddress, ULONG ZeroBits,
+  *     PULONG AllocationSize, ULONG AllocationType, ULONG Protect)
+@@ -3998,6 +4037,8 @@
+     case 165: return bridge_MmAllocateContiguousMemory;
+     case 166: return bridge_MmAllocateContiguousMemoryEx;
+     case 171: return bridge_MmFreeContiguousMemory;
++    case 167: return bridge_MmAllocateSystemMemory;
++    case 172: return bridge_MmFreeSystemMemory;
+     case 173: return bridge_MmGetPhysicalAddress;
+     case 182: return bridge_MmSetAddressProtect;
+     case 181: return bridge_MmQueryStatistics;

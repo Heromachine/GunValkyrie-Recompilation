@@ -1,0 +1,163 @@
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -2030,6 +2030,9 @@
+         # steps esi/edi DOWN after each element, so a backward copy starts at
+         # the last element and must be done element by element from the top
+         # -- memcpy from the end pointers writes past the destination.
++        # Forward copies go through recomp_rep_movs_fwd, never memcpy: x86
++        # defines overlapping forward copies (tables shifting down over
++        # themselves) and C memcpy does not (see recomp_types.h).
+         for op, size, mem in (("movsb", 1, "MEM8"), ("movsw", 2, "MEM16"),
+                               ("movsd", 4, "MEM32")):
+             if op in m:
+@@ -2040,7 +2043,7 @@
+                     f"{mem}(edi - _i*{size}) = {mem}(esi - _i*{size});",
+                     f"    esi -= {n}; edi -= {n};",
+                     "} else {",
+-                    f"    memcpy((void*)XBOX_PTR(edi), (void*)XBOX_PTR(esi), {n});",
++                    f"    recomp_rep_movs_fwd(edi, esi, ecx, {size});",
+                     f"    esi += {n}; edi += {n};",
+                     f"}} ecx = 0; /* rep {op} */",
+                 ]
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -311,6 +311,33 @@
+ 
+ /** Float/double memory access. */
+ #define MEMF(addr)   (*(volatile float    *)XBOX_PTR(addr))
++
++/* Forward rep movs (DF clear). x86 copies element by element upward, so a
++ * copy whose destination starts below its source (a table shifting down over
++ * itself, e.g. Gun Valkyrie's entity-id table remove at 0x44B93) is well
++ * defined, and one whose destination starts inside the source repeats the
++ * leading elements. C memcpy promises neither for overlapping buffers: Wine's
++ * happens to act like memmove, the native Windows CRT's does not, and the
++ * shifted table came out with a duplicated entry and a live object missing
++ * (lingering sounds, enemies drawn after leaving the id table, on Windows
++ * only). memmove matches the forward copy whenever the destination does not
++ * start inside the source; that case is copied element by element. */
++static inline void recomp_rep_movs_fwd(uint32_t dst, uint32_t src, uint32_t count, uint32_t size)
++{
++    uint32_t bytes = count * size;
++    if (bytes == 0)
++        return;
++    if (dst <= src || dst - src >= bytes) {
++        memmove((void *)XBOX_PTR(dst), (const void *)XBOX_PTR(src), bytes);
++        return;
++    }
++    for (uint32_t i = 0; i < count; i++) {
++        uint32_t d = dst + i * size, s = src + i * size;
++        if (size == 4) MEM32(d) = MEM32(s);
++        else if (size == 2) MEM16(d) = MEM16(s);
++        else MEM8(d) = MEM8(s);
++    }
++}
+ #define MEMD(addr)   (*(volatile double   *)XBOX_PTR(addr))
+ 
+ /**
+--- /dev/null
++++ b/tools/recomp/test_rep_movs_overlap.py
+@@ -0,0 +1,103 @@
++"""Forward rep movs must copy like the CPU, even over itself.
++
++x86 rep movs with DF clear copies element by element upward, so a table that
++shifts down over itself (destination below source) is well defined, and a
++destination that starts inside the source repeats the leading elements. The
++lifter used to emit memcpy, which C leaves undefined for overlapping buffers:
++the native Windows CRT then shifted Gun Valkyrie's entity-id table wrongly
++(a duplicated entry, a live object missing) while Wine's memcpy, which acts
++like memmove, hid it.
++"""
++import pathlib
++import re
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++from .disasm import Instruction
++from .lifter import Lifter
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++
++
++def reference(mem, dst, src, count, size):
++    mem = bytearray(mem)
++    for i in range(count):
++        d, s = dst + i * size, src + i * size
++        mem[d:d + size] = mem[s:s + size]
++    return bytes(mem)
++
++
++class RepMovsLifterTest(unittest.TestCase):
++    def test_forward_copies_never_use_memcpy(self):
++        for mnem, size in (("rep movsb", 1), ("rep movsw", 2), ("rep movsd", 4)):
++            insn = Instruction(0, 2, mnem, "", "f3a5")
++            generated = "\n".join(Lifter().lift_instruction(insn))
++            self.assertNotIn("memcpy", generated)
++            self.assertIn(f"recomp_rep_movs_fwd(edi, esi, ecx, {size});", generated)
++
++
++class RepMovsRuntimeTest(unittest.TestCase):
++    MEM = 256
++
++    @classmethod
++    def setUpClass(cls):
++        cc = shutil.which('cc')
++        if not cc:
++            raise unittest.SkipTest('C compiler required')
++        header = (ROOT / 'templates/runtime/recomp_types.h').read_text()
++        match = re.search(r'static inline void recomp_rep_movs_fwd\(.*?^\}',
++                          header, re.M | re.S)
++        if not match:
++            raise AssertionError('recomp_rep_movs_fwd not found')
++        cls.tmp = tempfile.TemporaryDirectory()
++        cls.addClassCleanup(cls.tmp.cleanup)
++        path = pathlib.Path(cls.tmp.name)
++        harness = r'''
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++static uint8_t guest[%d];
++#define XBOX_PTR(a) ((uintptr_t)guest + (uint32_t)(a))
++#define MEM8(a)  (*(volatile uint8_t  *)XBOX_PTR(a))
++#define MEM16(a) (*(volatile uint16_t *)XBOX_PTR(a))
++#define MEM32(a) (*(volatile uint32_t *)XBOX_PTR(a))
++''' % cls.MEM
++        harness += match.group(0)
++        harness += r'''
++int main(void) {
++    unsigned dst, src, count, size;
++    while (scanf("%u %u %u %u", &dst, &src, &count, &size) == 4) {
++        for (unsigned i = 0; i < sizeof(guest); i++) guest[i] = (uint8_t)(i * 7 + 3);
++        recomp_rep_movs_fwd(dst, src, count, size);
++        for (unsigned i = 0; i < sizeof(guest); i++) printf("%02x", guest[i]);
++        printf("\n");
++    }
++    return 0;
++}
++'''
++        (path / 'movs.c').write_text(harness)
++        cls.binary = path / 'movs'
++        subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror',
++                        str(path / 'movs.c'), '-o', str(cls.binary)], check=True)
++
++    def run_cases(self, cases):
++        out = subprocess.run([str(self.binary)], text=True, check=True, capture_output=True,
++                             input=''.join(f'{d} {s} {c} {z}\n' for d, s, c, z in cases))
++        return [bytes.fromhex(x) for x in out.stdout.split()]
++
++    def test_matches_forward_element_copy_for_every_overlap(self):
++        start = bytes((i * 7 + 3) & 0xFF for i in range(self.MEM))
++        cases = []
++        for size in (1, 2, 4):
++            for count in (0, 1, 2, 3, 5, 9, 16):
++                for src in (40, 41, 42, 64):
++                    for delta in range(-12, 13):
++                        cases.append((src + delta, src, count, size))
++        for case, got in zip(cases, self.run_cases(cases)):
++            self.assertEqual(got, reference(start, *case), case)
++
++
++if __name__ == '__main__':
++    unittest.main()

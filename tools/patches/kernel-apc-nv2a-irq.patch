@@ -1,0 +1,422 @@
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 004ed55..5454db1 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -875,9 +875,15 @@ static void bridge_NtAllocateVirtualMemory(void)
+     /* Read the base address hint (0 = let kernel choose) */
+     uint32_t base_hint = base_ptr ? BRIDGE_MEM32(base_ptr) : 0;
+ 
+-    if (g_kernel_call_count <= 200) {
+-        fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory: base=0x%08X size=%u type=0x%X prot=0x%X\n",
+-                base_hint, size, alloc_type, protect);
++    if (g_kernel_call_count <= 200 || (getenv("XBOXRECOMP_VM_TRACE") && size >= 0x8000)) {
++        fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory: base=0x%08X size=%u type=0x%X prot=0x%X ret=0x%08X\n",
++                base_hint, size, alloc_type, protect, BRIDGE_MEM32(g_esp - 4));
++        if (getenv("XBOXRECOMP_VM_TRACE")) {
++            fprintf(stderr, "    guest stack:");
++            for (int i = 0; i < 24; i++)
++                fprintf(stderr, " %08X", BRIDGE_MEM32(g_esp + i * 4));
++            fprintf(stderr, "\n");
++        }
+         fflush(stderr);
+     }
+ 
+@@ -1213,6 +1219,21 @@ static void bridge_KeWaitForSingleObject(void)
+ 
+ static HANDLE bridge_resolve_handle(uint32_t token);
+ 
++/* An alertable wait first runs the thread's queued file I/O APCs (see
++ * bridge_complete_file_io) and, if any ran, returns STATUS_USER_APC at once
++ * instead of waiting, as NT does. */
++#define BRIDGE_STATUS_USER_APC 0x000000C0u
++static unsigned bridge_deliver_pending_apcs(void);
++
++static int bridge_alertable_apcs(uint32_t alertable)
++{
++    if (alertable && bridge_deliver_pending_apcs()) {
++        g_eax = BRIDGE_STATUS_USER_APC;
++        return 1;
++    }
++    return 0;
++}
++
+ /* ── NtWaitForSingleObject (ordinal 233) ─────────────────── */
+ /*
+  * The synchronous sibling of ...Ex. Halo's synchronous ReadFile issues the read
+@@ -1226,6 +1247,8 @@ static void bridge_NtWaitForSingleObject(void)
+     uint32_t alertable   = STACK_ARG(1);
+     uint32_t timeout_ptr = STACK_ARG(2);
+ 
++    if (bridge_alertable_apcs(alertable))
++        return;
+     g_eax = (uint32_t)xbox_NtWaitForSingleObject(
+         handle, (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+ }
+@@ -1344,11 +1367,48 @@ static void bridge_NtWaitForSingleObjectEx(void)
+         fflush(stderr);
+     }
+ 
++    if (bridge_alertable_apcs(alertable))
++        return;
+     g_eax = (uint32_t)xbox_NtWaitForSingleObjectEx(
+         handle, (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable,
+         XBOX_TO_NATIVE(timeout_ptr));
+ }
+ 
++/* ── NtWaitForMultipleObjectsEx (ordinal 235, 6 args) ────── */
++/*
++ * NTSTATUS NtWaitForMultipleObjectsEx(ULONG Count, HANDLE Handles[],
++ *     WAIT_TYPE WaitType, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable,
++ *     PLARGE_INTEGER Timeout)
++ *
++ * Unbridged it returned 0 (= the first object signalled) and cleaned 20 of
++ * the 24 argument bytes. XAPI WaitForMultipleObjectsEx (Gun Valkyrie
++ * 0x00139DD7) pushes six. Gun Valkyrie's sound worker (sub_0010CFA0) waits
++ * on {quit, job} with it; a false "quit" would end the thread. Handles are
++ * guest tokens, resolved one by one. WaitType: 0 = WaitAll, 1 = WaitAny.
++ */
++static void bridge_NtWaitForMultipleObjectsEx(void)
++{
++    uint32_t count       = STACK_ARG(0);
++    uint32_t handles_va  = STACK_ARG(1);
++    uint32_t wait_type   = STACK_ARG(2);
++    uint32_t alertable   = STACK_ARG(4);
++    uint32_t timeout_ptr = STACK_ARG(5);
++    HANDLE   handles[MAXIMUM_WAIT_OBJECTS];
++    uint32_t i;
++
++    if (!count || count > MAXIMUM_WAIT_OBJECTS || !handles_va) {
++        g_eax = 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
++        return;
++    }
++    for (i = 0; i < count; i++)
++        handles[i] = bridge_resolve_handle(BRIDGE_MEM32(handles_va + i * 4));
++    if (bridge_alertable_apcs(alertable))
++        return;
++    g_eax = (uint32_t)xbox_NtWaitForMultipleObjectsEx(
++        count, handles, wait_type, (BOOLEAN)alertable,
++        XBOX_TO_NATIVE(timeout_ptr));
++}
++
+ /* ── MmQueryAddressProtect (ordinal 179) ─────────────────── */
+ /*
+  * Takes an Xbox VA, so the native pointer has to be formed before the query --
+@@ -1448,6 +1508,8 @@ static void bridge_KeDelayExecutionThread(void)
+         interval = &no_wait;
+     }
+ 
++    if (bridge_alertable_apcs(alertable))
++        return;
+     g_eax = (uint32_t)xbox_KeDelayExecutionThread(
+         (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable, interval);
+ }
+@@ -1924,6 +1986,27 @@ static volatile LONG g_connected_interrupt_count = 0;
+ #define BREAKDOWN_APU_ISR_ROUTINE 0x001D4F3Fu
+ static HANDLE g_apu_irq_event;
+ 
++/* NV2A raises bus IRQ 3. Its delivery thread waits on this event, set by
++ * nv2a_update_irq() whenever the GPU asserts its line, with the 60 Hz poll
++ * kept as the timeout. XBOXRECOMP_NV2A_IRQ_POLL=1 restores polling only. */
++#define NV2A_BUS_IRQ 3u
++static HANDLE g_nv2a_irq_event;
++extern void nv2a_set_irq_callback(void (*cb)(void *), void *opaque);
++
++/* The APU raises bus IRQ 5; XDK DSOUND connects its ISR there. Matching
++ * only Breakdown's routine address left every other title's APU ISR on the
++ * 60 Hz poll with no line gating: Gun Valkyrie's (sub_001933E1) handles
++ * each SE2FE_IDLE_VOICE trap in the ISR itself, and DSOUND's voice stop
++ * spins (sub_00193DEE) until that runs. One trap per 16 ms held the VP
++ * trapped (no audio produced) and the game thread spinning: flapping sound,
++ * hitches and multi-second freezes in combat. */
++#define APU_BUS_IRQ 5u
++static bool is_apu_interrupt(uint32_t interrupt_va)
++{
++    return BRIDGE_MEM32(interrupt_va + 0) == BREAKDOWN_APU_ISR_ROUTINE ||
++           BRIDGE_MEM32(interrupt_va + 8) == APU_BUS_IRQ;
++}
++
+ static void wake_breakdown_apu_isr(void *opaque)
+ {
+     HANDLE event = (HANDLE)opaque;
+@@ -1982,19 +2065,23 @@ static DWORD WINAPI interrupt_delivery_thread(LPVOID param)
+ 
+     routine = BRIDGE_MEM32(interrupt_va + 0);
+     context = BRIDGE_MEM32(interrupt_va + 4);
+-    apu_isr = routine == BREAKDOWN_APU_ISR_ROUTINE && g_apu_irq_event != NULL;
++    apu_isr = is_apu_interrupt(interrupt_va) && g_apu_irq_event != NULL;
++    HANDLE wake = apu_isr ? g_apu_irq_event : NULL;
++    if (BRIDGE_MEM32(interrupt_va + 8) == NV2A_BUS_IRQ && g_nv2a_irq_event)
++        wake = g_nv2a_irq_event;
+ 
+     fprintf(stderr, "  [KERNEL] interrupt delivery: armed on interrupt 0x%08X, "
+-            "routine=0x%08X context=0x%08X, %d Hz, thread %lu\n",
+-            interrupt_va, routine, context, INTERRUPT_DELIVERY_HZ,
++            "routine=0x%08X context=0x%08X vector=%u, %d Hz%s, thread %lu\n",
++            interrupt_va, routine, context, BRIDGE_MEM32(interrupt_va + 8),
++            INTERRUPT_DELIVERY_HZ, wake ? " + on raise" : "",
+             GetCurrentThreadId());
+     fflush(stderr);
+ 
+     for (;;) {
+         recomp_func_t fn;
+ 
+-        if (apu_isr)
+-            WaitForSingleObject(g_apu_irq_event, 1000 / INTERRUPT_DELIVERY_HZ);
++        if (wake)
++            WaitForSingleObject(wake, 1000 / INTERRUPT_DELIVERY_HZ);
+         else
+             Sleep(1000 / INTERRUPT_DELIVERY_HZ);
+ 
+@@ -2061,7 +2148,7 @@ static void bridge_KeConnectInterrupt(void)
+         LONG idx = InterlockedIncrement(&g_connected_interrupt_count) - 1;
+         if (idx < MAX_DELIVERED_INTERRUPTS) {
+             HANDLE h;
+-            if (routine == BREAKDOWN_APU_ISR_ROUTINE && !g_apu_irq_event) {
++            if (is_apu_interrupt(interrupt_va) && !g_apu_irq_event) {
+                 g_apu_irq_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+                 if (g_apu_irq_event && g_apu_state) {
+                     mcpx_apu_set_irq_callback(g_apu_state,
+@@ -2073,6 +2160,14 @@ static void bridge_KeConnectInterrupt(void)
+                     }
+                 }
+             }
++            if (BRIDGE_MEM32(interrupt_va + 8) == NV2A_BUS_IRQ && !g_nv2a_irq_event) {
++                const char *poll = getenv("XBOXRECOMP_NV2A_IRQ_POLL");
++                if (!(poll && poll[0] == '1')) {
++                    g_nv2a_irq_event = CreateEventA(NULL, FALSE, FALSE, NULL);
++                    if (g_nv2a_irq_event)
++                        nv2a_set_irq_callback(wake_breakdown_apu_isr, g_nv2a_irq_event);
++                }
++            }
+             g_connected_interrupts[idx] = interrupt_va;
+             h = CreateThread(NULL, 0, interrupt_delivery_thread,
+                               (LPVOID)(uintptr_t)interrupt_va, 0, NULL);
+@@ -2841,12 +2936,10 @@ static void bridge_NtOpenFile(void)
+  * cache-partition setup does exactly that, gives up after its 5-second SleepEx,
+  * and asserts "setup for new cache file failed (#0)".
+  *
+- * ponytail: the APC runs inline here rather than at the next alertable wait.
+- * The data really is ready by then, so the observable result matches; a title
+- * that depends on the APC *not* having run yet would notice. A per-thread
+- * deferred queue drained at alertable waits was tried for Halo's map streamer
+- * and made no difference (it still issues one 14 KB batch and stops), so it was
+- * dropped rather than risk changing this shared path for the other titles.
++ * The APC used to run inline here. A per-thread deferred queue drained at
++ * alertable waits was tried for Halo's map streamer and made no difference
++ * there; Gun Valkyrie needs it (see bridge_complete_file_io), so this copy
++ * defers. Shared-title regression gates are pending.
+  */
+ recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
+ 
+@@ -2861,13 +2954,24 @@ static void deliver_one_apc(uint32_t apc_routine, uint32_t apc_context,
+     if (!fn) fn = recomp_lookup_manual(apc_routine);
+     if (!fn) fn = recomp_lookup_kernel(apc_routine);
+     if (fn) {
+-        /* VOID ApcRoutine(PVOID ApcContext, PIO_STATUS_BLOCK, ULONG) */
++        /* VOID ApcRoutine(PVOID ApcContext, PIO_STATUS_BLOCK, ULONG)
++         *
++         * Restore esp exactly rather than popping a fixed count: the routine
++         * already pops its return address and arguments (a kernel export
++         * through dispatch: 4 + its 12 arg bytes; a stdcall title routine:
++         * ret 12), so the old extra `g_esp += 12` left the guest esp 12 bytes
++         * high after every file APC. Inside NtReadFile that went unnoticed;
++         * delivered from an alertable wait, XAPI WaitForSingleObjectEx's
++         * `pop esi` then read the wrong slot and Gun Valkyrie's sound setup
++         * (sub_0010C8E0) passed a NULL DirectSound to DownloadEffectsImage,
++         * which corrupted the heap. */
++        uint32_t saved_esp = g_esp;
+         g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
+         g_esp -= 4; BRIDGE_MEM32(g_esp) = iostatus;
+         g_esp -= 4; BRIDGE_MEM32(g_esp) = apc_context;
+         g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;   /* dummy return address */
+         fn();
+-        g_esp += 12;
++        g_esp = saved_esp;
+     } else {
+         uint32_t ord = 0;
+         if (apc_routine >= KERNEL_VA_BASE && apc_routine < KERNEL_VA_END) {
+@@ -2880,7 +2984,49 @@ static void deliver_one_apc(uint32_t apc_routine, uint32_t apc_context,
+ }
+ 
+ /* Per-thread pending-APC ring. An APC is delivered on the thread that issued
+- * the request, which is also the thread that waits, so thread-local is right. */
++ * the request, which is also the thread that waits, so thread-local is right.
++ *
++ * Deferred, as on NT: queued at completion and run at the issuing thread's
++ * next alertable wait (KeDelayExecutionThread / NtWaitFor*Object* with
++ * Alertable), which then returns STATUS_USER_APC without waiting. Gun
++ * Valkyrie's CRI ADX disc driver depends on it (sub_00143700): it issues
++ * ReadFileEx, requires its busy flag to still be set when the call returns,
++ * then SleepEx(0, TRUE)s and only marks the read complete if the APC cleared
++ * busy during that sleep. Run inline, busy was already clear on return, the
++ * driver took its "not in flight" branch and never completed the read, so
++ * the first sound-bank load hung "Now loading" forever.
++ * XBOXRECOMP_INLINE_FILE_APC=1 restores the old inline delivery. */
++#define BRIDGE_APC_RING 32
++static RECOMP_TLS struct {
++    uint32_t routine, context, iostatus;
++} s_apc_ring[BRIDGE_APC_RING];
++static RECOMP_TLS unsigned s_apc_head, s_apc_count;
++
++static int bridge_inline_file_apc(void)
++{
++    static int inline_apc = -1;
++    if (inline_apc < 0)
++        inline_apc = getenv("XBOXRECOMP_INLINE_FILE_APC") != NULL;
++    return inline_apc;
++}
++
++/* Run every APC queued on this thread. Returns how many ran. */
++static unsigned bridge_deliver_pending_apcs(void)
++{
++    unsigned ran = 0;
++    while (s_apc_count) {
++        unsigned slot = s_apc_head;
++        uint32_t routine = s_apc_ring[slot].routine;
++        uint32_t context = s_apc_ring[slot].context;
++        uint32_t iostatus = s_apc_ring[slot].iostatus;
++        s_apc_head = (s_apc_head + 1) % BRIDGE_APC_RING;
++        s_apc_count--;
++        deliver_one_apc(routine, context, iostatus);
++        ran++;
++    }
++    return ran;
++}
++
+ static void bridge_complete_file_io(uint32_t event_token, uint32_t apc_routine,
+                                     uint32_t apc_context, uint32_t iostatus)
+ {
+@@ -2888,8 +3034,24 @@ static void bridge_complete_file_io(uint32_t event_token, uint32_t apc_routine,
+         HANDLE ev = bridge_resolve_handle(event_token);
+         if (ev) SetEvent(ev);
+     }
+-    if (apc_routine) {
++    if (!apc_routine)
++        return;
++    if (bridge_inline_file_apc() || s_apc_count == BRIDGE_APC_RING) {
++        if (s_apc_count == BRIDGE_APC_RING) {
++            static int warned;
++            if (!warned++)
++                fprintf(stderr, "  [KERNEL] file I/O APC ring full; delivering "
++                        "inline\n");
++        }
+         deliver_one_apc(apc_routine, apc_context, iostatus);
++        return;
++    }
++    {
++        unsigned slot = (s_apc_head + s_apc_count) % BRIDGE_APC_RING;
++        s_apc_ring[slot].routine = apc_routine;
++        s_apc_ring[slot].context = apc_context;
++        s_apc_ring[slot].iostatus = iostatus;
++        s_apc_count++;
+     }
+ }
+ 
+@@ -3658,18 +3820,50 @@ static void bridge_NtReleaseMutant(void)
+  * This became reachable only once the semaphore bridges above were added; it
+  * is the next thing the same code path does.
+  */
++/* XBOXRECOMP_TRACE_SUSPEND=1: each suspend/resume with the calling and target
++ * host thread ids and the previous count (powers of two after the first 64). */
++static void bridge_trace_suspend(const char *what, uint32_t token, HANDLE h,
++                                 const char *when, ULONG prev)
++{
++    static int enabled = -1;
++    static volatile LONG n;
++    LONG k;
++    if (enabled < 0)
++        enabled = getenv("XBOXRECOMP_TRACE_SUSPEND") != NULL;
++    if (!enabled)
++        return;
++    k = InterlockedIncrement(&n);
++    if (k > 64 && (k & (k - 1)))
++        return;
++    fprintf(stderr, "  [SUSPEND] #%ld %s %s tid=%lu token=0x%08X target=%lu prev=%lu\n",
++            (long)k, what, when, GetCurrentThreadId(), token,
++            h ? GetThreadId(h) : 0, prev);
++    fflush(stderr);
++}
++
+ static void bridge_NtSuspendThread(void)
+ {
+-    g_eax = (uint32_t)xbox_NtSuspendThread(
+-        bridge_resolve_handle(STACK_ARG(0)),
+-        (PULONG)XBOX_TO_NATIVE(STACK_ARG(1)));
++    uint32_t token = STACK_ARG(0), prev_ptr = STACK_ARG(1);
++    HANDLE h = bridge_resolve_handle(token);
++    ULONG prev = 0;
++
++    bridge_trace_suspend("suspend", token, h, "enter", 0);
++    g_eax = (uint32_t)xbox_NtSuspendThread(h, &prev);
++    if (prev_ptr)
++        BRIDGE_MEM32(prev_ptr) = prev;
++    bridge_trace_suspend("suspend", token, h, "exit", prev);
+ }
+ 
+ static void bridge_NtResumeThread(void)
+ {
+-    g_eax = (uint32_t)xbox_NtResumeThread(
+-        bridge_resolve_handle(STACK_ARG(0)),
+-        (PULONG)XBOX_TO_NATIVE(STACK_ARG(1)));
++    uint32_t token = STACK_ARG(0), prev_ptr = STACK_ARG(1);
++    HANDLE h = bridge_resolve_handle(token);
++    ULONG prev = 0;
++
++    g_eax = (uint32_t)xbox_NtResumeThread(h, &prev);
++    if (prev_ptr)
++        BRIDGE_MEM32(prev_ptr) = prev;
++    bridge_trace_suspend("resume", token, h, "exit", prev);
+ }
+ 
+ /* ── ObfDereferenceObject (ordinal 250, fastcall: object in ecx)
+@@ -3908,7 +4102,7 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
+     case 232: return 12;  /* NtUserIoApcDispatcher (3) */
+     case 233: return 12;  /* NtWaitForSingleObject (3) */
+     case 234: return 16;  /* NtWaitForSingleObjectEx (4) */
+-    case 235: return 20;  /* NtWaitForMultipleObjectsEx (5) */
++    case 235: return 24;  /* NtWaitForMultipleObjectsEx (6) */
+     case 236: return 32;  /* NtWriteFile (8) */
+     case 237: return 32;  /* NtWriteFileGather (8) */
+     case 238: return  0;  /* NtYieldExecution (void) */
+@@ -4097,6 +4291,7 @@ static bridge_func_t bridge_for_ordinal(ULONG ordinal)
+     case 225: return bridge_NtSetEvent;
+     case 233: return bridge_NtWaitForSingleObject;
+     case 234: return bridge_NtWaitForSingleObjectEx;
++    case 235: return bridge_NtWaitForMultipleObjectsEx;
+     case 238: return bridge_NtYieldExecution;
+ 
+     /* Hardware */
+@@ -4391,6 +4586,33 @@ static void kernel_thunk_dispatch(void)
+      *
+      * Set g_kernel_watch_va to arm; zero (the default) costs one compare. */
+     uint32_t _watch_before = 0;
++    {
++        /* XBOXRECOMP_KWATCH=<hex VA> arms it from the environment. A change
++         * seen here, before this call, happened in guest code since the last
++         * kernel call on any thread; both calls are named. */
++        static int armed;
++        static volatile uint32_t last_value, last_ordinal, last_ret;
++        if (!armed) {
++            const char *w = getenv("XBOXRECOMP_KWATCH");
++            armed = 1;
++            if (w)
++                g_kernel_watch_va = (uint32_t)strtoul(w, NULL, 16);
++            if (g_kernel_watch_va)
++                last_value = BRIDGE_MEM32(g_kernel_watch_va);
++        }
++        if (g_kernel_watch_va) {
++            uint32_t now = BRIDGE_MEM32(g_kernel_watch_va);
++            if (now != last_value)
++                fprintf(stderr, "  [KWATCH] guest code changed Xbox VA 0x%08X: "
++                        "%08X -> %08X between ordinal %u (ret 0x%08X) and "
++                        "ordinal %u (ret 0x%08X, tid %lu)\n", g_kernel_watch_va,
++                        last_value, now, last_ordinal, last_ret, ordinal,
++                        BRIDGE_MEM32(g_esp - 4), GetCurrentThreadId());
++            last_value = now;
++            last_ordinal = ordinal;
++            last_ret = BRIDGE_MEM32(g_esp - 4);
++        }
++    }
+     if (g_kernel_watch_va) {
+         _watch_before = BRIDGE_MEM32(g_kernel_watch_va);
+     }

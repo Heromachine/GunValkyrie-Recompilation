@@ -1,0 +1,1371 @@
+diff --git i/src/d3d/d3d8_device.c w/src/d3d/d3d8_device.c
+index 65a1d32..5b8c85c 100644
+--- i/src/d3d/d3d8_device.c
++++ w/src/d3d/d3d8_device.c
+@@ -20,6 +20,24 @@
+ #include <string.h>
+ #include <stdlib.h>   /* getenv/strtol, for the frame dump below */
+ 
++/* Swap-chain sync interval, XBOXRECOMP_PRESENT_INTERVAL (default 1). The
++ * present runs on the PFIFO puller at FLIP_STALL, so a vsync wait the host
++ * never satisfies stalls the whole command stream: under Wine, a window the
++ * compositor is not showing gets no frame callbacks and every Present(1)
++ * times out after a second (Gun Valkyrie, 2026-10-15: one frame a second
++ * whenever the window was off screen). Titles paced by the emulated vblank
++ * can use 0. */
++static UINT present_interval(void)
++{
++    static int v = -1;
++    if (v < 0) {
++        const char *e = getenv("XBOXRECOMP_PRESENT_INTERVAL");
++        v = e && *e ? atoi(e) : 1;
++        if (v < 0 || v > 4) v = 1;
++    }
++    return (UINT)v;
++}
++
+ /* ================================================================
+  * Internal device state
+  * ================================================================ */
+@@ -170,9 +188,9 @@ void d3d8_PresentFrame(void)
+         }
+     }
+ 
+-    /* Present the backbuffer (VSync = 1) */
++    /* Present the backbuffer (sync interval: present_interval()) */
+     if (g_device_state.swap_chain)
+-        IDXGISwapChain_Present(g_device_state.swap_chain, 1, 0);
++        IDXGISwapChain_Present(g_device_state.swap_chain, present_interval(), 0);
+ }
+ 
+ /* ================================================================
+@@ -490,7 +508,7 @@ static HRESULT __stdcall dev_Present(IDirect3DDevice8 *self, const RECT *src, co
+         DispatchMessageA(&msg);
+     }
+ 
+-    return IDXGISwapChain_Present(g_device_state.swap_chain, 1, 0);
++    return IDXGISwapChain_Present(g_device_state.swap_chain, present_interval(), 0);
+ }
+ 
+ static HRESULT __stdcall dev_GetBackBuffer(IDirect3DDevice8 *self, INT iBackBuffer, DWORD Type, IDirect3DSurface8 **ppSurface)
+@@ -1198,7 +1216,7 @@ static HRESULT __stdcall dev_Swap(IDirect3DDevice8 *self, DWORD Flags)
+         DispatchMessageA(&msg);
+     }
+ 
+-    return IDXGISwapChain_Present(g_device_state.swap_chain, 1, 0);
++    return IDXGISwapChain_Present(g_device_state.swap_chain, present_interval(), 0);
+ }
+ 
+ /* ================================================================
+diff --git i/src/d3d/d3d8_vsh.c w/src/d3d/d3d8_vsh.c
+index 6ad315a..be9de6d 100644
+--- i/src/d3d/d3d8_vsh.c
++++ w/src/d3d/d3d8_vsh.c
+@@ -1151,9 +1151,29 @@ int d3d8_vsh_generate_hlsl(const NV2AVshProgram *program,
+         "            fogFactor = nv2aFog.z + pow(2.0, -fogDistance * fogDistance * nv2aFog.w * nv2aFog.w * 32.0) - 1.5;\n"
+         "        }\n"
+         "        if (fogMode >= 4) fogFactor = abs(fogFactor);\n"
++        /* xemu vsh.c: an infinite distance or a NaN factor gives 1 for
++         * linear and exp fog, 0 for exp-abs and exp2. Without this a
++         * program writing oFog = 1/v0.w with w = 0 (Gun Valkyrie's
++         * full-screen composite) fogged the whole frame to the fog colour.
++         * Bit tests, so the compiler cannot fold them away. */
++        "        {\n"
++        "            float fogSpecial = (fogMode == 0 || fogMode == 4 || fogMode == 1) ? 1.0 : 0.0;\n"
++        "            uint fogDBits = asuint(fogDistance) & 0x7FFFFFFFu;\n"
++        "            uint fogFBits = asuint(fogFactor) & 0x7FFFFFFFu;\n"
++        "            if (fogDBits == 0x7F800000u || fogFBits > 0x7F800000u) fogFactor = fogSpecial;\n"
++        "            fogFactor = clamp(fogFactor, -3.402823466e38, 3.402823466e38);\n"
++        "        }\n"
+         /* XBOXRECOMP_DBG_FOGF=<f>: force the fog factor (debug) */
+         "        if (nv2aSurface.w > 0.0) fogFactor = nv2aSurface.w;\n"
+         "        oFog = (float4)fogFactor;\n"
++        /* XBOXRECOMP_DBG_FOGF<0 (debug): paint the fog inputs instead --
++         * red = distance mod 1000, green = factor <= 0, blue = NaN -- and
++         * draw unfogged. */
++        "        if (nv2aSurface.w < 0.0) {\n"
++        "            oD0 = float4(frac(abs(fogDistance) / 1000.0), fogFactor <= 0.0 ? 1.0 : 0.0,\n"
++        "                         (fogFactor != fogFactor) ? 1.0 : 0.0, 1.0);\n"
++        "            oFog = float4(1.0, 1.0, 1.0, 1.0);\n"
++        "        }\n"
+         "    }\n\n");
+ 
+     /* Populate output structure */
+@@ -1653,6 +1673,8 @@ void d3d8_vsh_set_surface(float width, float height, float zmax)
+         if (fogf < 0.0f) {
+             const char *e = getenv("XBOXRECOMP_DBG_FOGF");
+             fogf = e ? (float)atof(e) : 0.0f;
++            if (fogf < 0.0f)
++                fogf = -2.0f;   /* sentinel stays negative: re-read guard below */
+         }
+         g_vsh_constants.surface[3] = fogf;
+     }
+@@ -1855,6 +1877,122 @@ static void ff_emit_skinning(StrBuf *sb, int mix, int count, const char *type,
+     }
+ }
+ 
++/* Material colour source, xemu MATERIAL_COLOR_SRC_*: the expression it
++ * names for an rgb or alpha read. */
++static const char *ff_material_src(uint8_t src, const char *material, const char *swz)
++{
++    static char buf[2][48];
++    static int n;
++    char *b = buf[n++ & 1];
++    if (src == 1)
++        snprintf(b, sizeof(buf[0]), "diffuse.%s", swz);
++    else if (src == 2)
++        snprintf(b, sizeof(buf[0]), "specular.%s", swz);
++    else
++        snprintf(b, sizeof(buf[0]), "%s", material);
++    return b;
++}
++
++/* Front-face lighting, ported from xemu vsh-ff.c (the `lighting` branch and
++ * the specular tail after it). Reads tPosition/tNormal from the skinning code
++ * above and writes oD0/oD1/oB0/oB1. */
++static void ff_emit_lighting(StrBuf *sb, const NV2AVshFFState *ff)
++{
++    const char *alpha = ff->diffuse_src == 0 ? "ffMisc.y"
++                      : ff->diffuse_src == 2 ? "specular.a" : "diffuse.a";
++    int i;
++
++    char scene_ambient[32];
++    snprintf(scene_ambient, sizeof(scene_ambient), "ltctxa[%d].xyz", NV2A_LTCTXA_FR_AMB);
++    sb_append(sb, "    oD0 = float4(%s, %s);\n",
++              ff_material_src(ff->ambient_src, scene_ambient, "rgb"), alpha);
++    sb_append(sb, "    oD0.rgb *= ltctxa[%d].rgb;\n", NV2A_LTCTXA_CM_COL);
++    sb_append(sb, "    oD0.rgb += %s;\n",
++              ff_material_src(ff->emission_src, scene_ambient, "rgb"));
++    sb_append(sb, "    oD1 = float4(0.0, 0.0, 0.0, specular.a);\n");
++    if (ff->local_eye)
++        sb_append(sb, "    float3 VPeye = normalize(c[%d].xyz / c[%d].w - tPosition.xyz / tPosition.w);\n",
++                  NV2A_XFCTX_EYEP, NV2A_XFCTX_EYEP);
++
++    for (i = 0; i < 8; i++) {
++        int type = ff->light[i];
++        if (type == 0)
++            continue;
++        sb_append(sb, "    /* Light %d */ {\n", i);
++        if (type == 2 || type == 3) {      /* local, spot */
++            sb_append(sb,
++                "    float3 tPos = tPosition.xyz / tPosition.w;\n"
++                "    float3 VP = lightLocalPosition[%d].xyz - tPos;\n"
++                "    float d = length(VP);\n"
++                "    if (d <= ltc1[%d].x) {\n"
++                "    VP = normalize(VP);\n"
++                "    float attenuation = 1.0 / (lightLocalAttenuation[%d].x\n"
++                "                               + lightLocalAttenuation[%d].y * d\n"
++                "                               + lightLocalAttenuation[%d].z * d * d);\n"
++                "    float3 halfVector = normalize(VP + %s);\n"
++                "    float nDotVP = max(0.0, dot(tNormal, VP));\n"
++                "    float nDotHV = max(0.0, dot(tNormal, halfVector));\n",
++                i, NV2A_LTC1_R0 + i, i, i, i,
++                ff->local_eye ? "VPeye" : "float3(0.0, 0.0, 0.0)");
++        }
++        if (type == 1) {                   /* infinite */
++            sb_append(sb,
++                "    {\n"
++                "    float attenuation = 1.0;\n"
++                "    float3 lightDirection = normalize(lightInfiniteDirection[%d].xyz);\n"
++                "    float nDotVP = max(0.0, dot(tNormal, lightDirection));\n", i);
++            if (ff->local_eye)
++                sb_append(sb, "    float nDotHV = max(0.0, dot(tNormal, normalize(lightDirection + VPeye)));\n");
++            else
++                sb_append(sb, "    float nDotHV = max(0.0, dot(tNormal, lightInfiniteHalfVector[%d].xyz));\n", i);
++        } else if (type == 3) {            /* spot: D3D spotlight factor */
++            sb_append(sb,
++                "    float4 spotDir = ltctxa[%d];\n"
++                "    float invScale = 1.0 / length(spotDir.xyz);\n"
++                "    float cosHalfPhi = -invScale * spotDir.w;\n"
++                "    float cosHalfTheta = invScale + cosHalfPhi;\n"
++                "    float spotDirDotVP = dot(spotDir.xyz, VP);\n"
++                "    float rho = invScale * spotDirDotVP;\n"
++                "    if (rho > cosHalfTheta) {\n"
++                "    } else if (rho <= cosHalfPhi) {\n"
++                "        attenuation = 0.0;\n"
++                "    } else {\n"
++                "        attenuation *= spotDirDotVP + spotDir.w;\n"
++                "    }\n", NV2A_LTCTXA_L0_SPT + 2 * i);
++        }
++        sb_append(sb,
++            "    float pf = (nDotVP == 0.0 || nDotHV == 0.0) ? 0.0 : pow(nDotHV, ffMisc.x);\n"
++            "    float3 lightAmbient = ltctxb[%d].xyz * attenuation;\n"
++            "    float3 lightDiffuse = ltctxb[%d].xyz * attenuation * nDotVP;\n"
++            "    float3 lightSpecular = ltctxb[%d].xyz * attenuation * pf;\n"
++            "    oD0.xyz += lightAmbient;\n",
++            NV2A_LTCTXB_L0_AMB + 6 * i, NV2A_LTCTXB_L0_DIF + 6 * i, NV2A_LTCTXB_L0_SPC + 6 * i);
++        sb_append(sb, "    oD0.xyz += %s;\n",
++                  ff->diffuse_src == 0 ? "lightDiffuse"
++                  : ff->diffuse_src == 2 ? "specular.xyz * lightDiffuse"
++                  : "diffuse.xyz * lightDiffuse");
++        sb_append(sb, "    oD1.xyz += %s;\n",
++                  ff->specular_src == 0 ? "lightSpecular"
++                  : ff->specular_src == 2 ? "specular.xyz * lightSpecular"
++                  : "diffuse.xyz * lightSpecular");
++        sb_append(sb, "    }\n    }\n");
++    }
++
++    /* Two-sided lighting is not implemented (xemu: TODO). */
++    sb_append(sb, "    oB0 = backDiffuse;\n    oB1 = backSpecular;\n");
++
++    if (!ff->specular_enable) {
++        sb_append(sb, "    oD1 = float4(0.0, 0.0, 0.0, 1.0);\n"
++                      "    oB1 = float4(0.0, 0.0, 0.0, 1.0);\n");
++    } else {
++        if (!ff->separate_specular)
++            sb_append(sb, "    oD0.xyz += oD1.xyz;\n    oB0.xyz += oB1.xyz;\n"
++                          "    oD1 = specular;\n    oB1 = backSpecular;\n");
++        if (ff->ignore_specular_alpha)
++            sb_append(sb, "    oD1.a = 1.0;\n    oB1.a = 1.0;\n");
++    }
++}
++
+ int d3d8_vsh_generate_ff_hlsl(const NV2AVshFFState *ff, char *buf, int bufsize)
+ {
+     StrBuf sb;
+@@ -1869,13 +2007,24 @@ int d3d8_vsh_generate_ff_hlsl(const NV2AVshFFState *ff, char *buf, int bufsize)
+         "    float4 nv2aSurface;\n"
+         "    float4 nv2aFog;\n"
+         "};\n"
++        "cbuffer FF_Lights : register(b3) {\n"
++        "    float4 ltctxa[%d];\n"
++        "    float4 ltctxb[%d];\n"
++        "    float4 ltc1[%d];\n"
++        "    float4 lightInfiniteHalfVector[8];\n"
++        "    float4 lightInfiniteDirection[8];\n"
++        "    float4 lightLocalPosition[8];\n"
++        "    float4 lightLocalAttenuation[8];\n"
++        "    float4 ffMisc;   /* x specular power, y material alpha */\n"
++        "};\n"
+         "float4 nv2a_rowdot(float4 v, int b) {\n"
+         "    return float4(dot(v, c[b]), dot(v, c[b + 1]), dot(v, c[b + 2]), dot(v, c[b + 3]));\n"
+         "}\n"
+         "float4 nv2a_nan_to_one(float4 v) {\n"
+         "    bool4 nan = (asuint(v) & 0x7FFFFFFF) > 0x7F800000;\n"
+         "    return nan ? 1.0 : v;\n"
+-        "}\n\n", NV2A_VS_MAX_CONSTANTS);
++        "}\n\n", NV2A_VS_MAX_CONSTANTS, NV2A_LTCTXA_COUNT, NV2A_LTCTXB_COUNT,
++        NV2A_LTC1_COUNT);
+ 
+     sb_append(&sb, "struct VS_IN {\n");
+     for (i = 0; i < NV2A_VS_MAX_INPUTS; i++)
+@@ -1965,15 +2114,18 @@ int d3d8_vsh_generate_ff_hlsl(const NV2AVshFFState *ff, char *buf, int bufsize)
+             sb_append(&sb, "    oT%d = nv2a_rowdot(oT%d, %d);\n", i, i,
+                       NV2A_XFCTX_T0MAT + 8 * i);
+ 
+-    /* Lighting not ported yet: colours pass through, as xemu with it off. */
+-    sb_append(&sb,
+-        "    oD0 = diffuse;\n"
+-        "    oD1 = specular;\n"
+-        "    oB0 = backDiffuse;\n"
+-        "    oB1 = backSpecular;\n");
+-    if (!ff->specular_enable)
+-        sb_append(&sb, "    oD1 = float4(0.0, 0.0, 0.0, 1.0);\n"
+-                       "    oB1 = float4(0.0, 0.0, 0.0, 1.0);\n");
++    if (!ff->lighting) {
++        sb_append(&sb,
++            "    oD0 = diffuse;\n"
++            "    oD1 = specular;\n"
++            "    oB0 = backDiffuse;\n"
++            "    oB1 = backSpecular;\n");
++        if (!ff->specular_enable)
++            sb_append(&sb, "    oD1 = float4(0.0, 0.0, 0.0, 1.0);\n"
++                           "    oB1 = float4(0.0, 0.0, 0.0, 1.0);\n");
++    } else {
++        ff_emit_lighting(&sb, ff);
++    }
+ 
+     /* Fog distance into oFog.x, for the shared fog-factor code below. */
+     if (ff->fog_enable) {
+@@ -2025,8 +2177,28 @@ int d3d8_vsh_generate_ff_hlsl(const NV2AVshFFState *ff, char *buf, int bufsize)
+         "            fogFactor = nv2aFog.z + pow(2.0, -fogDistance * fogDistance * nv2aFog.w * nv2aFog.w * 32.0) - 1.5;\n"
+         "        }\n"
+         "        if (fogMode >= 4) fogFactor = abs(fogFactor);\n"
++        /* xemu vsh.c: an infinite distance or a NaN factor gives 1 for
++         * linear and exp fog, 0 for exp-abs and exp2. Without this a
++         * program writing oFog = 1/v0.w with w = 0 (Gun Valkyrie's
++         * full-screen composite) fogged the whole frame to the fog colour.
++         * Bit tests, so the compiler cannot fold them away. */
++        "        {\n"
++        "            float fogSpecial = (fogMode == 0 || fogMode == 4 || fogMode == 1) ? 1.0 : 0.0;\n"
++        "            uint fogDBits = asuint(fogDistance) & 0x7FFFFFFFu;\n"
++        "            uint fogFBits = asuint(fogFactor) & 0x7FFFFFFFu;\n"
++        "            if (fogDBits == 0x7F800000u || fogFBits > 0x7F800000u) fogFactor = fogSpecial;\n"
++        "            fogFactor = clamp(fogFactor, -3.402823466e38, 3.402823466e38);\n"
++        "        }\n"
+         "        if (nv2aSurface.w > 0.0) fogFactor = nv2aSurface.w;\n"
+         "        oFog = (float4)fogFactor;\n"
++        /* XBOXRECOMP_DBG_FOGF<0 (debug): paint the fog inputs instead --
++         * red = distance mod 1000, green = factor <= 0, blue = NaN -- and
++         * draw unfogged. */
++        "        if (nv2aSurface.w < 0.0) {\n"
++        "            oD0 = float4(frac(abs(fogDistance) / 1000.0), fogFactor <= 0.0 ? 1.0 : 0.0,\n"
++        "                         (fogFactor != fogFactor) ? 1.0 : 0.0, 1.0);\n"
++        "            oFog = float4(1.0, 1.0, 1.0, 1.0);\n"
++        "        }\n"
+         "    }\n"
+         "    VS_OUT o;\n"
+         "    o.oPos = oPos;\n"
+@@ -2045,6 +2217,47 @@ int d3d8_vsh_generate_ff_hlsl(const NV2AVshFFState *ff, char *buf, int bufsize)
+     return sb.overflow ? -1 : sb.pos;
+ }
+ 
++static NV2AFFLights g_ff_lights;
++static BOOL g_ff_lights_dirty = TRUE;
++static ID3D11Buffer *g_ff_lights_cb;
++
++NV2AFFLights *d3d8_vsh_ff_lights(void)
++{
++    return &g_ff_lights;
++}
++
++void d3d8_vsh_ff_lights_changed(void)
++{
++    g_ff_lights_dirty = TRUE;
++}
++
++/* Upload the light banks if they changed and bind them at register(b3). */
++static void bind_ff_lights(ID3D11DeviceContext *ctx)
++{
++    D3D11_MAPPED_SUBRESOURCE mapped;
++
++    if (!g_ff_lights_cb) {
++        D3D11_BUFFER_DESC bd;
++        ID3D11Device *dev = d3d8_GetD3D11Device();
++        memset(&bd, 0, sizeof(bd));
++        bd.ByteWidth = (UINT)sizeof(g_ff_lights);
++        bd.Usage = D3D11_USAGE_DYNAMIC;
++        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
++        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++        if (!dev || FAILED(ID3D11Device_CreateBuffer(dev, &bd, NULL, &g_ff_lights_cb)))
++            return;
++        g_ff_lights_dirty = TRUE;
++    }
++    if (g_ff_lights_dirty &&
++        SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)g_ff_lights_cb,
++                                          0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
++        memcpy(mapped.pData, &g_ff_lights, sizeof(g_ff_lights));
++        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)g_ff_lights_cb, 0);
++        g_ff_lights_dirty = FALSE;
++    }
++    ID3D11DeviceContext_VSSetConstantBuffers(ctx, 3, 1, &g_ff_lights_cb);
++}
++
+ BOOL d3d8_vsh_prepare_ff_draw(const NV2AVshFFState *ff)
+ {
+     static char hlsl_buf[32768];
+@@ -2055,14 +2268,8 @@ BOOL d3d8_vsh_prepare_ff_draw(const NV2AVshFFState *ff)
+     ctx = d3d8_GetD3D11Context();
+     if (!ctx || !ff)
+         return FALSE;
+-    if (ff->lighting) {
+-        static int warned;
+-        if (!warned) {
+-            warned = 1;
+-            fprintf(stderr, "D3D8 VSH: fixed-function lighting is not ported yet; "
+-                    "lit draws use their vertex colours\n");
+-        }
+-    }
++    if (ff->lighting)
++        bind_ff_lights(ctx);
+     /* Salted so a state can never alias a program's microcode hash. */
+     hash = fnv1a_hash(ff, sizeof(*ff)) ^ 0x46465348u;   /* "FFSH" */
+     entry = cache_lookup(hash);
+diff --git i/src/d3d/d3d8_vsh.h w/src/d3d/d3d8_vsh.h
+index 6acc88f..e08ffcd 100644
+--- i/src/d3d/d3d8_vsh.h
++++ w/src/d3d/d3d8_vsh.h
+@@ -576,8 +576,11 @@ UINT d3d8_vsh_input_format_size(DXGI_FORMAT fmt);
+  * so the generated shader reads c[] exactly as a translated program does,
+  * and shares its input/output structures and screen->clip epilogue.
+  *
+- * Lighting is NOT ported yet: with lighting enabled the shader passes the
+- * vertex colours through (as xemu does with lighting off) and logs once.
++ * Lighting follows vsh-ff.c too: front-face infinite, local and spot lights,
++ * colour-material sources, scene ambient and emission, specular power
++ * reconstructed from SET_SPECULAR_PARAMS. Light data lives in NV2AFFLights
++ * (xemu's ltctxa/ltctxb/ltc1 banks plus the per-light vectors), uploaded to
++ * register(b3). Two-sided (back) lighting is not implemented, as in xemu.
+  * ================================================================ */
+ 
+ /* xemu's XFCTX slots: absolute indices into the 192 constants. */
+@@ -594,14 +597,56 @@ UINT d3d8_vsh_input_format_size(DXGI_FORMAT fmt);
+ typedef struct {
+     uint8_t  skinning;        /* SET_SKIN_MODE value, 0..6 (xemu's order) */
+     uint8_t  normalization;   /* SET_NORMALIZATION_ENABLE */
+-    uint8_t  lighting;        /* SET_LIGHTING_ENABLE (not yet ported) */
++    uint8_t  lighting;        /* SET_LIGHTING_ENABLE */
+     uint8_t  specular_enable; /* SET_SPECULAR_ENABLE */
+     uint8_t  fog_enable;      /* SET_FOG_ENABLE */
+     uint8_t  foggen;          /* SET_FOG_GEN_MODE value */
+     uint8_t  texmat_enable[4];/* SET_TEXTURE_MATRIX_ENABLE[stage] */
+     uint16_t texgen[4][4];    /* SET_TEXGEN_S/T/R/Q[stage] method values */
++    /* Lighting (meaningful only with `lighting` set; zero otherwise so the
++     * state hash stays stable). */
++    uint8_t  light[8];        /* SET_LIGHT_ENABLE_MASK: 0 off, 1 infinite,
++                               * 2 local, 3 spot */
++    uint8_t  local_eye;       /* SET_LIGHT_CONTROL LOCALEYE */
++    uint8_t  separate_specular;     /* SET_LIGHT_CONTROL SEPARATE_SPECULAR */
++    uint8_t  ignore_specular_alpha; /* !SET_LIGHT_CONTROL ALPHA_FROM_MATERIAL_SPECULAR */
++    uint8_t  emission_src, ambient_src, diffuse_src, specular_src;
++                              /* SET_COLOR_MATERIAL: 0 material, 1 diffuse,
++                               * 2 specular (xemu MATERIAL_COLOR_SRC_*) */
+ } NV2AVshFFState;
+ 
++/* xemu's light banks (NV_IGRAPH_XF_LTCTXA_*, LTCTXB_*, LTC1_*), as float4s. */
++#define NV2A_LTCTXA_COUNT 26
++#define NV2A_LTCTXB_COUNT 52
++#define NV2A_LTC1_COUNT   20
++#define NV2A_LTCTXA_L0_K    0x00   /* spot falloff, light n at + 2n */
++#define NV2A_LTCTXA_L0_SPT  0x01   /* spot direction, light n at + 2n */
++#define NV2A_LTCTXA_FR_AMB  0x11   /* scene ambient */
++#define NV2A_LTCTXA_CM_COL  0x13   /* material emission */
++#define NV2A_LTCTXB_L0_AMB  0x00   /* light n at + 6n */
++#define NV2A_LTCTXB_L0_DIF  0x01
++#define NV2A_LTCTXB_L0_SPC  0x02
++#define NV2A_LTCTXB_L0_BAMB 0x03
++#define NV2A_LTCTXB_L0_BDIF 0x04
++#define NV2A_LTCTXB_L0_BSPC 0x05
++#define NV2A_LTC1_R0        0x01   /* local range, light n at + n */
++
++typedef struct {
++    float ltctxa[NV2A_LTCTXA_COUNT][4];
++    float ltctxb[NV2A_LTCTXB_COUNT][4];
++    float ltc1[NV2A_LTC1_COUNT][4];
++    float infinite_half_vector[8][4];
++    float infinite_direction[8][4];
++    float local_position[8][4];
++    float local_attenuation[8][4];
++    float misc[4];            /* x specular power, y material alpha */
++} NV2AFFLights;
++
++/* The light data fixed-function draws read. Callers change it in place and
++ * then call d3d8_vsh_ff_lights_changed() so the next draw uploads it. */
++NV2AFFLights *d3d8_vsh_ff_lights(void);
++void d3d8_vsh_ff_lights_changed(void);
++
+ /* The attributes every fixed-function shader reads: position, weight,
+  * normal, diffuse, specular, fog coord, back diffuse/specular, texture
+  * 0-3 (v0-v5, v7-v12). Pack vertices with this mask; an attribute the draw
+diff --git i/src/nv2a/nv2a_core.c w/src/nv2a/nv2a_core.c
+index 7a080a3..422b646 100644
+--- i/src/nv2a/nv2a_core.c
++++ w/src/nv2a/nv2a_core.c
+@@ -32,6 +32,8 @@ NV2AState *nv2a_get_state(void) {
+  * IRQ aggregation (from xemu nv2a.c)
+  * ============================================================ */
+ 
++static bool g_pfifo_async_enabled; /* defined with the PFIFO async code */
++
+ void nv2a_update_irq(NV2AState *d)
+ {
+     /* PFIFO */
+@@ -643,12 +645,24 @@ void pvideo_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
+  * PGRAPH - graphics engine (stub for Phase 1)
+  * ============================================================ */
+ 
++static void pgraph_wake_pusher(NV2AState *d);
++
+ uint64_t pgraph_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     NV2AState *d = (NV2AState *)opaque;
+-    uint64_t r = addr == NV_PGRAPH_PATT_COLOR0
+-        ? __atomic_load_n(&d->pgraph.regs[addr], __ATOMIC_ACQUIRE)
+-        : d->pgraph.regs[addr];
++    uint64_t r;
++    /* The interrupt registers are state (nv2a_update_irq reads the same
++     * fields), not a plain register file. */
++    if (addr == NV_PGRAPH_INTR)
++        r = __atomic_load_n(&d->pgraph.pending_interrupts, __ATOMIC_ACQUIRE);
++    else if (addr == NV_PGRAPH_INTR_EN)
++        r = __atomic_load_n(&d->pgraph.enabled_interrupts, __ATOMIC_ACQUIRE);
++    else
++        r = (addr == NV_PGRAPH_PATT_COLOR0 ||
++             addr == NV_PGRAPH_ZSTENCILCLEARVALUE ||
++             addr == NV_PGRAPH_COLORCLEARVALUE)
++            ? __atomic_load_n(&d->pgraph.regs[addr], __ATOMIC_ACQUIRE)
++            : d->pgraph.regs[addr];
+     nv2a_reg_log_read(NV_PGRAPH, addr, size, r);
+     return r;
+ }
+@@ -657,6 +671,36 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
+ {
+     NV2AState *d = (NV2AState *)opaque;
+     nv2a_reg_log_write(NV_PGRAPH, addr, size, val);
++    if (addr == NV_PGRAPH_FIFO) {
++        uint32_t off = !(val & 1);
++        __atomic_store_n(&d->pgraph.fifo_access_off, off, __ATOMIC_RELEASE);
++        if (!off && __atomic_exchange_n(&d->pgraph.waiting_for_fifo, 0, __ATOMIC_ACQ_REL))
++            pgraph_wake_pusher(d);
++    }
++    if (addr == NV_PGRAPH_INTR) {
++        /* Write-1-to-clear. Clearing the error bit is the driver's
++         * acknowledgement of a NO_OPERATION software method: the pusher that
++         * was stopped on it may go on. */
++        __atomic_fetch_and(&d->pgraph.pending_interrupts, ~(uint32_t)val,
++                           __ATOMIC_ACQ_REL);
++        if (!(d->pgraph.pending_interrupts & NV_PGRAPH_INTR_ERROR) &&
++            __atomic_load_n(&d->pgraph.waiting_for_nop, __ATOMIC_ACQUIRE)) {
++            if (__atomic_load_n(&d->pgraph.fifo_access_off, __ATOMIC_ACQUIRE)) {
++                d->pgraph.nop_since = GetTickCount64();
++                __atomic_store_n(&d->pgraph.waiting_for_fifo, 1, __ATOMIC_RELEASE);
++            }
++            __atomic_store_n(&d->pgraph.waiting_for_nop, 0, __ATOMIC_RELEASE);
++        }
++        nv2a_update_irq(d);
++        pgraph_wake_pusher(d);
++        return;
++    }
++    if (addr == NV_PGRAPH_INTR_EN) {
++        __atomic_store_n(&d->pgraph.enabled_interrupts, (uint32_t)val,
++                         __ATOMIC_RELEASE);
++        nv2a_update_irq(d);
++        return;
++    }
+     d->pgraph.regs[addr] = val;
+ }
+ 
+@@ -735,6 +779,18 @@ void pgraph_method(NV2AState *d, uint32_t subchannel,
+         __atomic_store_n(&d->pgraph.regs[NV_PGRAPH_PATT_COLOR0],
+                          param, __ATOMIC_RELEASE);
+ 
++    /* The clear values are PGRAPH registers too (xemu pgraph.c). The XDK's
++     * callback software method stores the callback in ZSTENCILCLEARVALUE and
++     * its argument in COLORCLEARVALUE, then raises a NO_OPERATION notify
++     * whose handler reads both back and calls the callback. Without them
++     * Breakdown's handler called address 0. */
++    if (method == NV097_SET_ZSTENCIL_CLEAR_VALUE)
++        __atomic_store_n(&d->pgraph.regs[NV_PGRAPH_ZSTENCILCLEARVALUE],
++                         param, __ATOMIC_RELEASE);
++    else if (method == NV097_SET_COLOR_CLEAR_VALUE)
++        __atomic_store_n(&d->pgraph.regs[NV_PGRAPH_COLORCLEARVALUE],
++                         param, __ATOMIC_RELEASE);
++
+     /* XBOXRECOMP_METHODTRACE=<frame> prints every method of that ONE frame.
+      *
+      * Scoped to a frame because the interesting question is always "what did
+@@ -761,7 +817,45 @@ void pgraph_method(NV2AState *d, uint32_t subchannel,
+      * the legacy counters further down never see them; presenting has to
+      * happen here or it does not happen at all. Flush first: the translator
+      * batches draws and the last one of the frame is still pending. */
++    /* NO_OPERATION with a non-zero parameter is a software method call: on
++     * hardware it traps into the driver through a PGRAPH notify interrupt, and
++     * the pusher stays stopped until the driver clears the error bit (xemu
++     * pgraph.c NV097_NO_OPERATION). Burnout's D3D uses it to learn that the
++     * GPU has drained far enough to reuse push-buffer space: it queues the
++     * method, resets a KEVENT and waits on it for the interrupt handler. Left
++     * as a plain no-op the event is never signalled and that wait can never
++     * end, which only shows when the GPU lags the CPU (async PFIFO).
++     *
++     * Only taken when the interrupt can actually be delivered: a title that
++     * has not enabled the PGRAPH error interrupt and PMC interrupts would
++     * stall the pusher with nobody to release it. pfifo_pull also releases a
++     * stall that outlives NOP_STALL_TIMEOUT_MS, so a handler that never runs
++     * cannot hang the GPU. */
++    if (method == M_NO_OPERATION && param != 0 && g_pfifo_async_enabled) {
++        d->pgraph.regs[NV_PGRAPH_TRAPPED_ADDR] =
++            (0u << 20) | ((subchannel & 7u) << 16) | (method & 0x1FFFu);
++        d->pgraph.regs[NV_PGRAPH_TRAPPED_DATA_LOW] = param;
++        d->pgraph.regs[NV_PGRAPH_NSOURCE] = NV_PGRAPH_NSOURCE_NOTIFICATION;
++        d->pgraph.nop_since = GetTickCount64();
++        __atomic_store_n(&d->pgraph.waiting_for_nop, 1, __ATOMIC_RELEASE);
++        __atomic_fetch_or(&d->pgraph.pending_interrupts,
++                          NV_PGRAPH_INTR_ERROR, __ATOMIC_ACQ_REL);
++        nv2a_update_irq(d);
++        {
++            static int logged;
++            if (logged < 8) {
++                logged++;
++                fprintf(stderr, "[PGRAPH] NO_OPERATION param=0x%08X: notify "
++                        "interrupt raised, pusher stopped until acknowledged\n",
++                        param);
++                fflush(stderr);
++            }
++        }
++        return;
++    }
++
+     if (method == M_FLIP_STALL) {
++        pgraph_d3d11_trace_flip();
+         pgraph_d3d11_flush();
+         g_pgraph_flip_count++;
+         if (g_pgraph_flip_count <= 5 || (g_pgraph_flip_count % 300) == 0) {
+@@ -780,7 +874,37 @@ void pgraph_method(NV2AState *d, uint32_t subchannel,
+                     (unsigned)d->pcrtc.start);
+             fflush(stderr);
+         }
+-        d3d8_PresentFrame();
++        {
++            /* XBOXRECOMP_PGRAPH_PROFILE: time spent presenting. The present
++             * waits for vsync inside the puller, so a throttled swap chain
++             * stalls the whole command stream without showing up in the
++             * method profile. */
++            static int prof = -1;
++            static ULONGLONG since, total, worst;
++            static unsigned count;
++            ULONGLONG t0 = 0, dt;
++            if (prof < 0) {
++                const char *e = getenv("XBOXRECOMP_PGRAPH_PROFILE");
++                prof = e && strcmp(e, "1") == 0;
++            }
++            if (prof) t0 = GetTickCount64();
++            d3d8_PresentFrame();
++            if (prof) {
++                ULONGLONG now = GetTickCount64();
++                dt = now - t0;
++                total += dt;
++                if (dt > worst) worst = dt;
++                count++;
++                if (!since) since = now;
++                if (now - since >= 5000) {
++                    fprintf(stderr, "[PRESENT PROFILE] presents=%u total_ms=%llu max_ms=%llu\n",
++                            count, (unsigned long long)total, (unsigned long long)worst);
++                    since = now;
++                    total = worst = 0;
++                    count = 0;
++                }
++            }
++        }
+         return;
+     }
+ 
+@@ -1240,6 +1364,39 @@ static bool pfifo_deep_trace_enabled(void)
+     return enabled != 0;
+ }
+ 
++/* A pusher stopped on a NO_OPERATION software method waits for the driver's
++ * interrupt handler. If that handler never runs (not connected, masked), the
++ * stall would be permanent, so give up after this long and carry on as the
++ * earlier plain-no-op behaviour did. */
++#define NOP_STALL_TIMEOUT_MS 250
++
++static bool pgraph_nop_stalled(NV2AState *d)
++{
++    if (__atomic_load_n(&d->pgraph.waiting_for_fifo, __ATOMIC_ACQUIRE)) {
++        if (GetTickCount64() - d->pgraph.nop_since <= NOP_STALL_TIMEOUT_MS)
++            return true;
++        __atomic_store_n(&d->pgraph.waiting_for_fifo, 0, __ATOMIC_RELEASE);
++        fprintf(stderr, "[PGRAPH] FIFO access not re-enabled within %d ms after a "
++                "NOP notify: releasing the pusher\n", NOP_STALL_TIMEOUT_MS);
++    }
++    if (!__atomic_load_n(&d->pgraph.waiting_for_nop, __ATOMIC_ACQUIRE))
++        return false;
++    if (GetTickCount64() - d->pgraph.nop_since > NOP_STALL_TIMEOUT_MS) {
++        static int logged;
++        __atomic_store_n(&d->pgraph.waiting_for_nop, 0, __ATOMIC_RELEASE);
++        __atomic_fetch_and(&d->pgraph.pending_interrupts,
++                           ~(uint32_t)NV_PGRAPH_INTR_ERROR, __ATOMIC_ACQ_REL);
++        nv2a_update_irq(d);
++        if (logged++ < 8) {
++            fprintf(stderr, "[PGRAPH] NO_OPERATION notify not acknowledged "
++                    "within %d ms: releasing the pusher\n", NOP_STALL_TIMEOUT_MS);
++            fflush(stderr);
++        }
++        return false;
++    }
++    return true;
++}
++
+ static void pfifo_pull(NV2AState *d, uint32_t channel, const char *source)
+ {
+     static uint32_t trace_lines;
+@@ -1276,6 +1433,8 @@ static void pfifo_pull(NV2AState *d, uint32_t channel, const char *source)
+         put = pfifo_load(&d->user.dma_put[channel]);
+         if (get == put)
+             break;
++        if (pgraph_nop_stalled(d))
++            break;
+         if (s->method_data_pending) {
+             uint32_t param = pb_read32(get);
+             get += 4;
+@@ -1326,6 +1485,13 @@ static void pfifo_pull(NV2AState *d, uint32_t channel, const char *source)
+             get = s->jmp_shadow;
+         } else if ((word & 0xe0030003) == 0x00000000 ||
+                    (word & 0xe0030003) == 0x40000000) {
++            /* A method header is real progress. The runaway guard is for a
++             * stream that only ever jumps back to itself; counting every word
++             * since the last drain instead fired under async PFIFO, where a
++             * busy push buffer can go a long time without GET reaching PUT,
++             * and skipped to PUT -- dropping fences and the NOP that D3D was
++             * waiting on (HeroLab Burnout task 3eb8a752). */
++            s->words = 0;
+             s->increasing = (word & 0x40000000) == 0;
+             s->method_count = (word >> 18) & 0x7ff;
+             s->method_index = 0;
+@@ -1387,6 +1553,15 @@ static void pfifo_pull(NV2AState *d, uint32_t channel, const char *source)
+     }
+ }
+ 
++/* The driver acknowledged a PGRAPH interrupt: let a stopped pusher run. In
++ * async mode the worker sleeps on work_event; in sync mode the next GET/PUT
++ * access pulls. */
++static void pgraph_wake_pusher(NV2AState *d)
++{
++    if (g_pfifo_async_enabled)
++        SetEvent(d->pfifo.work_event);
++}
++
+ /* Decode on a dedicated thread. PUT only publishes a pointer and signals the
+  * event; GET polling observes published progress without taking the decoder
+  * lock. The event remembers a kick that arrives while the worker is busy. */
+@@ -1408,6 +1583,10 @@ static DWORD WINAPI pfifo_async_worker(LPVOID opaque)
+                 uint32_t get = pfifo_load(&d->user.dma_get[channel]);
+                 uint32_t put = pfifo_load(&d->user.dma_put[channel]);
+                 if (get == put) continue;
++                /* Stopped on a NO_OPERATION software method: not work, so the
++                 * loop below does not spin. The driver's acknowledgement
++                 * (pgraph_write NV_PGRAPH_INTR) sets work_event again. */
++                if (pgraph_nop_stalled(d)) continue;
+                 did_work = true;
+                 InterlockedExchange(&g_pfifo_async_channel, (LONG)channel);
+                 InterlockedExchange(&g_pfifo_async_stage, 2);
+@@ -1797,6 +1976,9 @@ void nv2a_raise_vblank(void)
+      * a title that has not enabled vblank must not see one pending. */
+     d->pcrtc.pending_interrupts |= NV_PCRTC_INTR_0_VBLANK;
+     nv2a_update_irq(d);
++    /* The 60 Hz tick also bounds a NO_OPERATION stall whose handler never
++     * ran, even when nothing is polling the puller. */
++    (void)pgraph_nop_stalled(d);
+ }
+ 
+ /* ============================================================
+diff --git i/src/nv2a/nv2a_pgraph_d3d11.c w/src/nv2a/nv2a_pgraph_d3d11.c
+index 9586cb0..287bb85 100644
+--- i/src/nv2a/nv2a_pgraph_d3d11.c
++++ w/src/nv2a/nv2a_pgraph_d3d11.c
+@@ -399,6 +399,10 @@ static struct {
+         uint8_t  skin_mode, normalization, lighting, specular_enable, foggen;
+         uint8_t  texmat_enable[4];
+         uint16_t texgen[4][4];   /* SET_TEXGEN_S/T/R/Q per stage */
++        uint32_t light_mask;     /* SET_LIGHT_ENABLE_MASK: 2 bits per light */
++        uint32_t light_control;  /* SET_LIGHT_CONTROL */
++        uint32_t color_material; /* SET_COLOR_MATERIAL */
++        float    specular_params[6];
+     } ff;
+ 
+     /* Texture state per stage (4 stages). Addresses per nv2a_regs.h --
+@@ -603,17 +607,22 @@ static void dbg_reload(void)
+  * draw of that one frame, in order. Off unless set. */
+ static int surftrace_on(void)
+ {
+-    static long want = -2, every;
++    static long want = -2, every, span = 30;
+     long f = (long)g_pg.stats.frames;
+     if (want == -2) {
+         const char *e = getenv("XBOXRECOMP_SURFTRACE");
+         const char *ev = getenv("XBOXRECOMP_SURFTRACE_EVERY");
++        const char *es = getenv("XBOXRECOMP_SURFTRACE_SPAN");
+         want = e ? strtol(e, NULL, 0) : -1;
+         every = ev ? strtol(ev, NULL, 0) : 0;
++        if (es && strtol(es, NULL, 0) > 0)
++            span = strtol(es, NULL, 0);
+     }
+-    /* g_pg.stats.frames ticks several times per displayed frame, so a live
+-     * trace covers 30 ticks: at least one whole frame. */
+-    if ((uint32_t)f >= g_trace_frame && (uint32_t)f - g_trace_frame < 30)
++    /* g_pg.stats.frames ticks at every flush: each FLIP_STALL, and each
++     * semaphore release. A live trace covers `span` ticks (default 30,
++     * XBOXRECOMP_SURFTRACE_SPAN). Gun Valkyrie releases a semaphore about
++     * once a draw, so a whole frame there needs several hundred. */
++    if ((uint32_t)f >= g_trace_frame && (uint32_t)f - g_trace_frame < (uint32_t)span)
+         return 1;
+     if (want < 0)
+         return 0;
+@@ -871,6 +880,132 @@ static void ff_const_component(int row, int comp, uint32_t param)
+     d3d8_vsh_set_constant(row, f4, 1);
+ }
+ 
++/* Specular power from SET_SPECULAR_PARAMS, which carries the D3D lighting
++ * curve's coefficients rather than the exponent. Verbatim port of xemu
++ * pgraph.c reconstruct_specular_power (curve fits from xgu). */
++struct CurveCoefficients { float a, b, c; };
++static const struct CurveCoefficients curve_coefficients[] = {
++  {1.000108475163f, -9.838607076280f, 54.829089549713f},
++  {1.199164441703f, -3.292603784852f, 7.799987995214f},
++  {8.653441252033f, 29.189473787191f, 43.586027561823f},
++  {-531.307758450301f, 117.398468683934f, 113.155490738338f},
++  {-4.662713151292f, 1.221108944572f, 1.217360986939f},
++  {-124.435242105211f, 35.401219563514f, 35.408114377045f},
++  {10672560.259502287954f, 21565843.555823743343f, 10894794.336297152564f},
++  {-51973801.463933646679f, -104199997.554352939129f, -52225454.356278456748f},
++  {972270.324080004124f, 2025882.096547174733f, 1054898.052467488218f},
++};
++static const float kCoefficient0StepPoints[] = {
++  -0.022553957999f, -0.421539008617f, -0.678715527058f, -0.838916420937f,
++  -0.961754500866f, -0.990773200989f, -0.994858562946f, -0.996561050415f,
++  -0.999547004700f,
++};
++static float reconstruct_quadratic(float c0, const struct CurveCoefficients *k)
++{
++    return k->a + k->b * c0 + k->c * c0 * c0;
++}
++static float reconstruct_saturation_growth_rate(float c0, const struct CurveCoefficients *k)
++{
++    return (k->a * c0) / (k->b + k->c * c0);
++}
++static float (* const reconstruct_func_map[])(float, const struct CurveCoefficients *) = {
++  reconstruct_quadratic, reconstruct_quadratic, reconstruct_quadratic,
++  reconstruct_saturation_growth_rate, reconstruct_saturation_growth_rate,
++  reconstruct_saturation_growth_rate, reconstruct_quadratic,
++  reconstruct_quadratic, reconstruct_quadratic,
++};
++static float reconstruct_specular_power(const float *params)
++{
++    float c0, c3, power = 0.0f, half_power = 0.0f;
++    unsigned i, n = sizeof(kCoefficient0StepPoints) / sizeof(kCoefficient0StepPoints[0]);
++
++    if (params[1] > 0.0f && params[2] < 1.0f)
++        return params[2] - (params[0] * 2.0f);
++    c0 = params[0];
++    c3 = params[3];
++    if (c0 > 0.0f || c3 > 0.0f)
++        return 0.0001f;
++    for (i = 0; i < n; ++i)
++        if (c0 > kCoefficient0StepPoints[i]) {
++            power = reconstruct_func_map[i](c0, &curve_coefficients[i]);
++            break;
++        }
++    for (i = 0; i < n; ++i)
++        if (c3 > kCoefficient0StepPoints[i]) {
++            half_power = reconstruct_func_map[i](c3, &curve_coefficients[i]);
++            break;
++        }
++    if (power == 0.0f || (half_power > power && c0 < -0.1f))
++        return half_power * 2.0f;
++    return power;
++}
++
++/* Fixed-function lighting methods, ported from xemu pgraph.c: light and
++ * material colours land in the ltctxa/ltctxb/ltc1 banks, the per-light
++ * vectors beside them, all read by the generated shader at register(b3). */
++static int ff_light_method(uint32_t method, uint32_t param)
++{
++    NV2AFFLights *L = d3d8_vsh_ff_lights();
++    float f = u2f(param);
++    uint32_t slot, light, part;
++
++    switch (method) {
++    case NV097_SET_LIGHT_CONTROL:     g_pg.ff.light_control = param;  return 1;
++    case NV097_SET_COLOR_MATERIAL:    g_pg.ff.color_material = param; return 1;
++    case NV097_SET_LIGHT_ENABLE_MASK: g_pg.ff.light_mask = param;     return 1;
++    case NV097_SET_MATERIAL_ALPHA:
++        L->misc[1] = f;
++        d3d8_vsh_ff_lights_changed();
++        return 1;
++    default: break;
++    }
++    if (method >= NV097_SET_MATERIAL_EMISSION && method < NV097_SET_MATERIAL_EMISSION + 12) {
++        L->ltctxa[NV2A_LTCTXA_CM_COL][(method - NV097_SET_MATERIAL_EMISSION) / 4] = f;
++    } else if (method >= NV097_SET_SCENE_AMBIENT_COLOR && method < NV097_SET_SCENE_AMBIENT_COLOR + 12) {
++        L->ltctxa[NV2A_LTCTXA_FR_AMB][(method - NV097_SET_SCENE_AMBIENT_COLOR) / 4] = f;
++    } else if (method >= NV097_SET_SPECULAR_PARAMS && method < NV097_SET_SPECULAR_PARAMS + 24) {
++        slot = (method - NV097_SET_SPECULAR_PARAMS) / 4;
++        g_pg.ff.specular_params[slot] = f;
++        if (slot == 5)
++            L->misc[0] = reconstruct_specular_power(g_pg.ff.specular_params);
++    } else if (method >= NV097_SET_BACK_LIGHT_AMBIENT_COLOR &&
++               method < NV097_SET_BACK_LIGHT_AMBIENT_COLOR + 8 * 0x40) {
++        slot = (method - NV097_SET_BACK_LIGHT_AMBIENT_COLOR) / 4;
++        light = slot / 16;
++        part = slot % 16;
++        if (part >= 9)
++            return 1;
++        L->ltctxb[NV2A_LTCTXB_L0_BAMB + part / 3 + light * 6][part % 3] = f;
++    } else if (method >= NV097_SET_LIGHT_AMBIENT_COLOR &&
++               method < NV097_SET_LIGHT_AMBIENT_COLOR + 8 * 0x80) {
++        slot = (method - NV097_SET_LIGHT_AMBIENT_COLOR) / 4;
++        light = slot / 32;
++        part = slot % 32;
++        if (part < 9)            /* ambient, diffuse, specular colours */
++            L->ltctxb[NV2A_LTCTXB_L0_AMB + part / 3 + light * 6][part % 3] = f;
++        else if (part == 9)      /* LOCAL_RANGE */
++            L->ltc1[NV2A_LTC1_R0 + light][0] = f;
++        else if (part < 13)      /* INFINITE_HALF_VECTOR */
++            L->infinite_half_vector[light][part - 10] = f;
++        else if (part < 16)      /* INFINITE_DIRECTION */
++            L->infinite_direction[light][part - 13] = f;
++        else if (part < 19)      /* SPOT_FALLOFF */
++            L->ltctxa[NV2A_LTCTXA_L0_K + light * 2][part - 16] = f;
++        else if (part < 23)      /* SPOT_DIRECTION */
++            L->ltctxa[NV2A_LTCTXA_L0_SPT + light * 2][part - 19] = f;
++        else if (part < 26)      /* LOCAL_POSITION */
++            L->local_position[light][part - 23] = f;
++        else if (part < 29)      /* LOCAL_ATTENUATION */
++            L->local_attenuation[light][part - 26] = f;
++        else
++            return 0;
++    } else {
++        return 0;
++    }
++    d3d8_vsh_ff_lights_changed();
++    return 1;
++}
++
+ /* Fixed-function transform methods, ported from xemu pgraph.c (SET_*_MATRIX,
+  * SET_TEXGEN_*, SET_SKIN_MODE, ...). Returns 1 if `method` was one. Method
+  * numbers and ranges are nv2a_regs.h's; slot arithmetic is xemu's. */
+@@ -1354,7 +1489,8 @@ static void tex_yuv422_to_bgra(const uint8_t *line, unsigned ix, int chroma_firs
+ 
+ /* How a stage's texture is laid out in guest memory, worked out on each bind
+  * from the format, image-rect, pitch and palette registers. */
+-enum { TEXK_A8R8G8B8_LINEAR, TEXK_YUV, TEXK_S3TC, TEXK_I8, TEXK_SZ_A8R8G8B8, TEXK_SZ_A8 };
++enum { TEXK_A8R8G8B8_LINEAR, TEXK_YUV, TEXK_S3TC, TEXK_I8, TEXK_SZ_A8R8G8B8, TEXK_SZ_A8,
++       TEXK_SZ_PACKED };
+ 
+ typedef struct {
+     int kind;
+@@ -1375,6 +1511,7 @@ static const char *tex_kind_name(const TexSource *ts)
+     case TEXK_I8:   return "I8->BGRA";
+     case TEXK_SZ_A8R8G8B8: return "SZ_A8R8G8B8->BGRA";
+     case TEXK_SZ_A8: return "SZ_A8->BGRA";
++    case TEXK_SZ_PACKED: return "SZ_16/X8R8G8B8->BGRA";
+     case TEXK_S3TC:
+         return ts->color == NV2A_TEXCONV_L_DXT1_A1R5G5B5 ? "DXT1->BGRA"
+              : ts->color == NV2A_TEXCONV_L_DXT23_A8R8G8B8 ? "DXT3->BGRA"
+@@ -1469,6 +1606,14 @@ static int tex_describe(int stage, TexSource *ts)
+      * every frame, and with neither decoded the shiny road read zero from
+      * its stage 3 (black road), while the skybox and the wheels lost their
+      * textures. */
++    /* Swizzled 16-bit and X8R8G8B8 (Gun Valkyrie, 2026-10-15): the title and
++     * intro backgrounds use them, and undecoded they fell back to
++     * diffuse-only and drew black. */
++    case NV2A_TEXCONV_SZ_A1R5G5B5:
++    case NV2A_TEXCONV_SZ_X1R5G5B5:
++    case NV2A_TEXCONV_SZ_A4R4G4B4:
++    case NV2A_TEXCONV_SZ_R5G6B5:
++    case NV2A_TEXCONV_SZ_X8R8G8B8:
+     case NV2A_TEXCONV_SZ_A8R8G8B8:
+     case NV2A_TEXCONV_SZ_A8:
+     case NV2A_TEXCONV_SZ_I8_A8R8G8B8:
+@@ -1508,6 +1653,12 @@ static int tex_describe(int stage, TexSource *ts)
+         } else if (ts->color == NV2A_TEXCONV_SZ_A8R8G8B8) {
+             ts->kind = TEXK_SZ_A8R8G8B8;   /* B,G,R,A in memory, as BGRA */
+             ts->src_len = (size_t)ts->width * ts->height * 4;
++        } else if (ts->color == NV2A_TEXCONV_SZ_X8R8G8B8) {
++            ts->kind = TEXK_SZ_PACKED;
++            ts->src_len = (size_t)ts->width * ts->height * 4;
++        } else if (ts->color <= NV2A_TEXCONV_SZ_R5G6B5) {
++            ts->kind = TEXK_SZ_PACKED;
++            ts->src_len = (size_t)ts->width * ts->height * 2;
+         } else if (ts->color == NV2A_TEXCONV_SZ_A8) {
+             ts->kind = TEXK_SZ_A8;
+             ts->src_len = (size_t)ts->width * ts->height;
+@@ -1564,6 +1715,9 @@ static void tex_decode_bgra(const TexSource *ts, uint8_t *out)
+     case TEXK_SZ_A8:
+         nv2a_texconv_decode_a8(ts->src, ts->width, ts->height, out);
+         break;
++    case TEXK_SZ_PACKED:
++        nv2a_texconv_decode_sz_packed(ts->color, ts->src, ts->width, ts->height, out);
++        break;
+     default:
+         break;
+     }
+@@ -1693,7 +1847,8 @@ static int tex_entry_create(TexCacheEntry *entry, const TexSource *ts, int stage
+     /* Linear formats are sampled with texel-space UVs (see this section's
+      * comment); everything else already arrives in [0,1]. */
+     entry->normalized = ts->kind == TEXK_S3TC || ts->kind == TEXK_I8 ||
+-                        ts->kind == TEXK_SZ_A8R8G8B8 || ts->kind == TEXK_SZ_A8;
++                        ts->kind == TEXK_SZ_A8R8G8B8 || ts->kind == TEXK_SZ_A8 ||
++                        ts->kind == TEXK_SZ_PACKED;
+     return 0;
+ }
+ 
+@@ -3200,6 +3355,79 @@ static uint32_t g_profile_inline_calls, g_profile_array_calls;
+ /* Decode the real per-vertex layout from what the title actually programmed
+  * via SET_VERTEX_DATA_ARRAY_FORMAT -- see the block comment above
+  * compute_vertex_layout(). */
++static void submit_draw(void);
++
++/* Immediate-mode vertices (xemu's inline buffer, pgraph.c
++ * pgraph_finish_inline_buffer_vertex). Inside BEGIN/END, completing a write
++ * of the POSITION attribute through SET_VERTEX_DATA* emits a vertex made of
++ * every attribute's current value. Without this the translator kept the
++ * values and drew nothing: Gun Valkyrie's attract-demo full-screen passes
++ * (positions via 0x1518, texcoords via 0x18C8) never reached the screen. */
++static float (*g_imm)[16][4];
++static uint32_t g_imm_count, g_imm_cap;
++static uint16_t g_imm_populated;
++
++static void imm_attr_written(unsigned slot, int completes)
++{
++    if (!g_pg.in_draw || slot >= 16)
++        return;
++    g_imm_populated |= (uint16_t)(1u << slot);
++    if (slot != NV2A_VERTEX_ATTR_POSITION || !completes)
++        return;
++    if (g_imm_count == g_imm_cap) {
++        uint32_t cap = g_imm_cap ? g_imm_cap * 2 : 1024;
++        void *p = realloc(g_imm, (size_t)cap * sizeof *g_imm);
++        if (!p)
++            return;
++        g_imm = p;
++        g_imm_cap = cap;
++    }
++    memcpy(g_imm[g_imm_count++], g_pg.inline_value, sizeof *g_imm);
++}
++
++/* Draw the immediate-mode vertices as float4 arrays of the attributes the
++ * draw wrote; the others keep their constant inline_value, as in xemu. */
++static void submit_immediate(void)
++{
++    static uint8_t *buf;
++    static size_t buf_cap;
++    NV2AVtxAttr saved[16];
++    uint32_t offset[16] = { 0 }, stride = 0, slots[16], nslots = 0;
++    size_t need;
++
++    if (g_imm_count == 0)
++        return;
++    memcpy(saved, g_pg.vattr, sizeof saved);
++    g_imm_populated |= 1u << NV2A_VERTEX_ATTR_POSITION;
++    for (uint32_t i = 0; i < 16; i++) {
++        if (g_imm_populated & (1u << i)) {
++            g_pg.vattr[i].format = NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_F;
++            g_pg.vattr[i].count = 4;
++            g_pg.vattr[i].size = 4;
++            offset[i] = stride;
++            stride += 16;
++            slots[nslots++] = i;
++        } else {
++            g_pg.vattr[i].count = 0;
++        }
++    }
++    need = (size_t)g_imm_count * stride;
++    if (need > buf_cap) {
++        void *p = realloc(buf, need);
++        if (!p)
++            goto out;
++        buf = p;
++        buf_cap = need;
++    }
++    for (uint32_t v = 0; v < g_imm_count; v++)
++        for (uint32_t s = 0; s < nslots; s++)
++            memcpy(buf + (size_t)v * stride + offset[slots[s]], g_imm[v][slots[s]], 16);
++    submit_vertices(buf, g_imm_count, offset, stride);
++out:
++    memcpy(g_pg.vattr, saved, sizeof saved);
++    g_imm_count = 0;
++}
++
+ static void submit_draw(void)
+ {
+     if (g_pg.inline_count == 0)
+@@ -3514,6 +3742,19 @@ static void submit_vertices(const uint8_t *base, uint32_t num_verts,
+         ffs.foggen = g_pg.ff.foggen;
+         memcpy(ffs.texmat_enable, g_pg.ff.texmat_enable, sizeof(ffs.texmat_enable));
+         memcpy(ffs.texgen, g_pg.ff.texgen, sizeof(ffs.texgen));
++        if (ffs.lighting) {
++            uint32_t lc = g_pg.ff.light_control, cm = g_pg.ff.color_material;
++            for (int l = 0; l < 8; l++)
++                ffs.light[l] = (uint8_t)((g_pg.ff.light_mask >> (2 * l)) & 3);
++            ffs.local_eye = (lc & NV097_SET_LIGHT_CONTROL_LOCALEYE) != 0;
++            ffs.separate_specular = (lc & NV097_SET_LIGHT_CONTROL_SEPARATE_SPECULAR) != 0;
++            ffs.ignore_specular_alpha =
++                (lc & NV097_SET_LIGHT_CONTROL_ALPHA_FROM_MATERIAL_SPECULAR) == 0;
++            ffs.emission_src = (uint8_t)(cm & 3);
++            ffs.ambient_src = (uint8_t)((cm >> 2) & 3);
++            ffs.diffuse_src = (uint8_t)((cm >> 4) & 3);
++            ffs.specular_src = (uint8_t)((cm >> 6) & 3);
++        }
+         d3d8_vsh_set_ff_state(&ffs);
+         use_ff = use_vsh = 1;
+     }
+@@ -3697,6 +3938,38 @@ static void submit_vertices(const uint8_t *base, uint32_t num_verts,
+         fprintf(stderr, " fog=%d/%d/%g/%g fc=%08X k1=%08X k0=%08X",
+                 g_pg.fog_enable, g_pg.fog_mode, g_pg.fog_param[0], g_pg.fog_param[1],
+                 g_pg.psh.fog_color, g_pg.psh.factor1[0], g_pg.psh.factor0[0]);
++        if (use_ff && g_pg.fog_enable) {
++            /* Fixed-function fog inputs: generation mode, fog plane (c[57])
++             * and the modelview rows tPosition comes from (c[8..11]). */
++            const float *fp = d3d8_vsh_get_constant(NV2A_XFCTX_FOG);
++            fprintf(stderr, " foggen=%u fogplane=(%g,%g,%g,%g)", g_pg.ff.foggen,
++                    fp[0], fp[1], fp[2], fp[3]);
++            for (int r = 0; r < 4; r++) {
++                const float *m = d3d8_vsh_get_constant(NV2A_XFCTX_MMAT0 + r);
++                fprintf(stderr, " mv%d=(%g,%g,%g,%g)", r, m[0], m[1], m[2], m[3]);
++            }
++            /* First element's position, its eye-space fog distance and the
++             * linear fog factor the vertex shader should produce. */
++            {
++                const NV2AVtxAttr *a = &g_pg.vattr[0];
++                uint32_t idx = g_pg.batch.element_count ? g_pg.batch.elements[0] : 0;
++                const uint8_t *p = (a->count >= 3 && a->size == 4)
++                    ? tex_guest_span(a->offset + idx * a->stride, 12) : NULL;
++                if (p) {
++                    float v[4] = { 0, 0, 0, 1 }, ez = fp[3];
++                    memcpy(v, p, 12);
++                    for (int k = 0; k < 4; k++) {
++                        const float *m = d3d8_vsh_get_constant(NV2A_XFCTX_MMAT0 + k);
++                        float e = m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3] * v[3];
++                        ez += fp[k < 3 ? k : 3] * (k < 3 ? e : 0.0f);
++                    }
++                    fprintf(stderr, " v0[%u]=(%g,%g,%g) fogd=%g fogf=%g", idx, v[0], v[1], v[2],
++                            ez, g_pg.fog_param[0] + ez * g_pg.fog_param[1] - 1.0f);
++                } else {
++                    fprintf(stderr, " v0=(fmt %u count %u size %u)", a->format, a->count, a->size);
++                }
++            }
++        }
+         fprintf(stderr, " clip=%g..%g ctl0=%08X shf=%u prog=%05X ctl=%X",
+                 u2f(g_pg.clip_min), u2f(g_pg.clip_max), g_pg.control0,
+                 g_pg.psh.shadow_func, g_pg.psh.stage_program, g_pg.psh.control);
+@@ -4086,6 +4359,7 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param)
+             /* END: submit accumulated vertices */
+             if (g_pg.in_draw) {
+                 submit_draw();
++                submit_immediate();
+                 submit_array_runs(g_pg.batch.run_total);
+                 if (!g_pg.batch.oom)
+                     submit_array_elements(g_pg.batch.elements,
+@@ -4099,6 +4373,8 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param)
+             g_pg.draw_mode = param;
+             g_pg.d3d_prim_type = nv2a_draw_mode_to_d3d(param);
+             g_pg.inline_count = 0;
++            g_imm_count = 0;
++            g_imm_populated = 0;
+             nv2a_vtx_batch_reset(&g_pg.batch);
+         }
+         return 1;
+@@ -4504,6 +4780,7 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param)
+         g_pg.inline_value[NV2A_VERTEX_ATTR_DIFFUSE][1] = ((param >> 8) & 0xFF) / 255.0f;
+         g_pg.inline_value[NV2A_VERTEX_ATTR_DIFFUSE][2] = ((param >> 16) & 0xFF) / 255.0f;
+         g_pg.inline_value[NV2A_VERTEX_ATTR_DIFFUSE][3] = ((param >> 24) & 0xFF) / 255.0f;
++        imm_attr_written(NV2A_VERTEX_ATTR_DIFFUSE, 1);
+         return 1;
+ 
+     /* ── Programmable vertex shader control registers ──
+@@ -4556,7 +4833,7 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param)
+          * which is the actual reason Breakdown's geometry never reached the
+          * screen: the vertex program and its constants never reached
+          * d3d8_vsh at all. See vsh_program_write()/vsh_constant_write(). */
+-        if (ff_method(method, param))
++        if (ff_method(method, param) || ff_light_method(method, param))
+             return 1;
+         if (method >= NV097_SET_TRANSFORM_PROGRAM &&
+             method <  NV097_SET_TRANSFORM_PROGRAM + 0x80) {
+@@ -4579,6 +4856,7 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param)
+             v[idx % 2] = u2f(param);
+             v[2] = 0.0f;
+             v[3] = 1.0f;
++            imm_attr_written(idx / 2, idx % 2 == 1);
+             return 1;
+         }
+         if (method >= NV097_SET_VERTEX_DATA2S && method < NV097_SET_VERTEX_DATA2S + 0x40 &&
+@@ -4588,6 +4866,7 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param)
+             v[1] = (float)(int16_t)(param >> 16);
+             v[2] = 0.0f;
+             v[3] = 1.0f;
++            imm_attr_written((method - NV097_SET_VERTEX_DATA2S) / 4, 1);
+             return 1;
+         }
+         if (method >= NV097_SET_VERTEX_DATA4UB && method < NV097_SET_VERTEX_DATA4UB + 0x40 &&
+@@ -4598,6 +4877,7 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param)
+             v[1] = ((param >> 8) & 0xFF) / 255.0f;
+             v[2] = ((param >> 16) & 0xFF) / 255.0f;
+             v[3] = ((param >> 24) & 0xFF) / 255.0f;
++            imm_attr_written(slot, 1);
+             return 1;
+         }
+         if (method >= NV097_SET_VERTEX_DATA4S_M && method < NV097_SET_VERTEX_DATA4S_M + 0x80 &&
+@@ -4606,12 +4886,29 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param)
+             float *v = g_pg.inline_value[idx / 2];
+             v[(idx % 2) * 2] = (float)(int16_t)(param & 0xFFFF);
+             v[(idx % 2) * 2 + 1] = (float)(int16_t)(param >> 16);
++            imm_attr_written(idx / 2, idx % 2 == 1);
+             return 1;
+         }
+         if (method >= NV097_SET_VERTEX_DATA4F_M && method < NV097_SET_VERTEX_DATA4F_M + 0x100 &&
+             !(method & 3)) {
+             unsigned idx = (method - NV097_SET_VERTEX_DATA4F_M) / 4;
+             g_pg.inline_value[idx / 4][idx % 4] = u2f(param);
++            imm_attr_written(idx / 4, idx % 4 == 3);
++            return 1;
++        }
++        /* SET_VERTEX3F/4F: the position attribute directly (xemu
++         * SET_VERTEX3F/SET_VERTEX4F); the last component emits the vertex. */
++        if (method >= NV097_SET_VERTEX3F && method < NV097_SET_VERTEX3F + 12 && !(method & 3)) {
++            unsigned c = (method - NV097_SET_VERTEX3F) / 4;
++            g_pg.inline_value[NV2A_VERTEX_ATTR_POSITION][c] = u2f(param);
++            g_pg.inline_value[NV2A_VERTEX_ATTR_POSITION][3] = 1.0f;
++            imm_attr_written(NV2A_VERTEX_ATTR_POSITION, c == 2);
++            return 1;
++        }
++        if (method >= NV097_SET_VERTEX4F && method < NV097_SET_VERTEX4F + 16 && !(method & 3)) {
++            unsigned c = (method - NV097_SET_VERTEX4F) / 4;
++            g_pg.inline_value[NV2A_VERTEX_ATTR_POSITION][c] = u2f(param);
++            imm_attr_written(NV2A_VERTEX_ATTR_POSITION, c == 3);
+             return 1;
+         }
+ 
+@@ -4687,6 +4984,36 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param)
+     }
+ }
+ 
++/* Marks a displayed-frame boundary (FLIP_STALL) in a surface trace. */
++void pgraph_d3d11_trace_flip(void)
++{
++    /* XBOXRECOMP_SURFTRACE_FLIP=<n>[,<n>...]: start a live trace (of
++     * XBOXRECOMP_SURFTRACE_SPAN ticks) at those displayed frames, the same
++     * count XBOXRECOMP_FRAMEDUMP uses, so a trace and a dump line up. */
++    static long flips, want[8];
++    static int nwant = -1;
++    if (nwant < 0) {
++        const char *e = getenv("XBOXRECOMP_SURFTRACE_FLIP");
++        nwant = 0;
++        while (e && *e && nwant < 8) {
++            char *end;
++            long v = strtol(e, &end, 0);
++            if (end == e)
++                break;
++            want[nwant++] = v;
++            e = *end == ',' ? end + 1 : end;
++        }
++    }
++    flips++;
++    for (int i = 0; i < nwant; i++)
++        if (flips == want[i]) {
++            g_trace_frame = g_pg.stats.frames;
++            fprintf(stderr, "[SURF] live trace at displayed frame %ld: tick %u\n",
++                    flips, g_trace_frame);
++        }
++    surftrace("FLIP f=%u flip=%ld", g_pg.stats.frames, flips);
++}
++
+ void pgraph_d3d11_flush(void)
+ {
+     static LARGE_INTEGER frequency;
+diff --git i/src/nv2a/nv2a_pgraph_d3d11.h w/src/nv2a/nv2a_pgraph_d3d11.h
+index 019eac8..e9dace5 100644
+--- i/src/nv2a/nv2a_pgraph_d3d11.h
++++ w/src/nv2a/nv2a_pgraph_d3d11.h
+@@ -38,6 +38,9 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param);
+ /* Flush any pending draw commands (call at end of frame). */
+ void pgraph_d3d11_flush(void);
+ 
++/* Mark a displayed-frame boundary in an XBOXRECOMP_SURFTRACE trace. */
++void pgraph_d3d11_trace_flip(void);
++
+ /* Occlusion (ZPASS_PIXEL_CNT) counting for NV097 reports: enable/disable
+  * counting, take the samples counted since the last collect (synchronously),
+  * and drop any in-flight count. See nv2a_core.c GET_REPORT. */
+diff --git i/src/nv2a/nv2a_state.h w/src/nv2a/nv2a_state.h
+index edee658..047836c 100644
+--- i/src/nv2a/nv2a_state.h
++++ w/src/nv2a/nv2a_state.h
+@@ -88,6 +88,21 @@ struct PGRAPHState {
+     uint32_t dma_semaphore;
+     uint32_t semaphore_offset;
+ 
++    /* NV097_NO_OPERATION with a non-zero parameter is a software method: it
++     * raises a PGRAPH error/notify interrupt and the pusher stays stopped
++     * until the driver acknowledges it by clearing NV_PGRAPH_INTR_ERROR
++     * (xemu pgraph.c, waiting_for_nop). nop_since is the GetTickCount64() at
++     * which the stall began, for the safety release in pfifo_pull. */
++    uint32_t waiting_for_nop;
++    /* NV_PGRAPH_FIFO access bit as last written (1 = methods accepted), and
++     * whether an acknowledged NOP notify is still held until the handler
++     * re-enables access: the handler acks NV_PGRAPH_INTR BEFORE it reads
++     * TRAPPED_DATA, and hardware keeps the next method out because the
++     * handler cleared FIFO access first. */
++    uint32_t fifo_access_off;
++    uint32_t waiting_for_fifo;
++    uint64_t nop_since;
++
+     /* Phase 3-4: Full PGRAPH state will go here */
+ };
+ 
+diff --git i/src/nv2a/nv2a_texconv.c w/src/nv2a/nv2a_texconv.c
+index bfad708..221f485 100644
+--- i/src/nv2a/nv2a_texconv.c
++++ w/src/nv2a/nv2a_texconv.c
+@@ -222,6 +222,62 @@ void nv2a_texconv_decode_i8(const uint8_t *indices, unsigned width,
+     }
+ }
+ 
++static uint8_t texconv_expand5(unsigned v) { return (uint8_t)((v << 3) | (v >> 2)); }
++static uint8_t texconv_expand6(unsigned v) { return (uint8_t)((v << 2) | (v >> 4)); }
++static uint8_t texconv_expand4(unsigned v) { return (uint8_t)((v << 4) | v); }
++
++int nv2a_texconv_decode_sz_packed(unsigned color_format, const uint8_t *src,
++                                  unsigned width, unsigned height, uint8_t *bgra)
++{
++    size_t i, n = (size_t)width * height;
++
++    if (color_format == NV2A_TEXCONV_SZ_X8R8G8B8) {
++        nv2a_texconv_unswizzle_2d(src, width, height, 4, bgra);
++        for (i = 0; i < n; i++)
++            bgra[i * 4 + 3] = 0xFF;
++        return 0;
++    }
++    if (color_format != NV2A_TEXCONV_SZ_A1R5G5B5 &&
++        color_format != NV2A_TEXCONV_SZ_X1R5G5B5 &&
++        color_format != NV2A_TEXCONV_SZ_A4R4G4B4 &&
++        color_format != NV2A_TEXCONV_SZ_R5G6B5)
++        return -1;
++
++    /* Unswizzle the 16-bit texels into the first 2n bytes, then expand from
++     * the end backwards: texel i's output (bytes 4i..4i+3) only overlaps
++     * texels 2i and 2i+1, which are already expanded. */
++    nv2a_texconv_unswizzle_2d(src, width, height, 2, bgra);
++    for (i = n; i-- > 0;) {
++        unsigned v = (unsigned)bgra[i * 2] | ((unsigned)bgra[i * 2 + 1] << 8);
++        uint8_t b, g, r, a;
++        switch (color_format) {
++        case NV2A_TEXCONV_SZ_R5G6B5:
++            r = texconv_expand5((v >> 11) & 0x1F);
++            g = texconv_expand6((v >> 5) & 0x3F);
++            b = texconv_expand5(v & 0x1F);
++            a = 0xFF;
++            break;
++        case NV2A_TEXCONV_SZ_A4R4G4B4:
++            a = texconv_expand4((v >> 12) & 0xF);
++            r = texconv_expand4((v >> 8) & 0xF);
++            g = texconv_expand4((v >> 4) & 0xF);
++            b = texconv_expand4(v & 0xF);
++            break;
++        default:    /* A1R5G5B5 / X1R5G5B5 */
++            a = color_format == NV2A_TEXCONV_SZ_X1R5G5B5 || (v & 0x8000) ? 0xFF : 0;
++            r = texconv_expand5((v >> 10) & 0x1F);
++            g = texconv_expand5((v >> 5) & 0x1F);
++            b = texconv_expand5(v & 0x1F);
++            break;
++        }
++        bgra[i * 4 + 0] = b;
++        bgra[i * 4 + 1] = g;
++        bgra[i * 4 + 2] = r;
++        bgra[i * 4 + 3] = a;
++    }
++    return 0;
++}
++
+ void nv2a_texconv_decode_a8(const uint8_t *src, unsigned width,
+                             unsigned height, uint8_t *bgra)
+ {
+diff --git i/src/nv2a/nv2a_texconv.h w/src/nv2a/nv2a_texconv.h
+index 92a1f41..4d766da 100644
+--- i/src/nv2a/nv2a_texconv.h
++++ w/src/nv2a/nv2a_texconv.h
+@@ -13,7 +13,12 @@
+ #include <stdint.h>
+ 
+ /* NV097_SET_TEXTURE_FORMAT_COLOR codes this file decodes. */
++#define NV2A_TEXCONV_SZ_A1R5G5B5      0x02
++#define NV2A_TEXCONV_SZ_X1R5G5B5      0x03
++#define NV2A_TEXCONV_SZ_A4R4G4B4      0x04
++#define NV2A_TEXCONV_SZ_R5G6B5        0x05
+ #define NV2A_TEXCONV_SZ_A8R8G8B8      0x06
++#define NV2A_TEXCONV_SZ_X8R8G8B8      0x07
+ #define NV2A_TEXCONV_SZ_I8_A8R8G8B8   0x0B
+ #define NV2A_TEXCONV_SZ_A8            0x19
+ #define NV2A_TEXCONV_L_DXT1_A1R5G5B5  0x0C
+@@ -52,4 +57,10 @@ void nv2a_texconv_decode_i8(const uint8_t *indices, unsigned width,
+ void nv2a_texconv_decode_a8(const uint8_t *src, unsigned width,
+                             unsigned height, uint8_t *bgra);
+ 
++/* Decode a swizzled 16-bit (A1R5G5B5, X1R5G5B5, A4R4G4B4, R5G6B5) or
++ * X8R8G8B8 texture to BGRA. X formats decode with alpha 255, as xemu samples
++ * them. Returns -1 for any other format. `bgra` holds width*height*4 bytes. */
++int nv2a_texconv_decode_sz_packed(unsigned color_format, const uint8_t *src,
++                                  unsigned width, unsigned height, uint8_t *bgra);
++
+ #endif /* NV2A_TEXCONV_H */

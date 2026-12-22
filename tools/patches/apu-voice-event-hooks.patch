@@ -1,0 +1,30 @@
+diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
+index 81393b8..c36463f 100644
+--- a/src/apu/apu_vp.c
++++ b/src/apu/apu_vp.c
+@@ -261,6 +261,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+ 
+     case NV1BA0_PIO_VOICE_ON: {
+         selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
++        if (g_apu_voice_event_hook) g_apu_voice_event_hook('N', selected_handle);
+ 
+         bool locked = is_voice_locked(d, (uint16_t)selected_handle);
+         if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
+@@ -346,6 +347,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+ 
+     case NV1BA0_PIO_VOICE_RELEASE: {
+         selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
++        if (g_apu_voice_event_hook) g_apu_voice_event_hook('R', selected_handle);
+ 
+         bool locked = is_voice_locked(d, (uint16_t)selected_handle);
+         if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
+@@ -376,6 +378,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+         break;
+ 
+     case NV1BA0_PIO_VOICE_PAUSE:
++        if (g_apu_voice_event_hook)
++            g_apu_voice_event_hook((argument & NV1BA0_PIO_VOICE_PAUSE_ACTION) ? 'P' : 'U',
++                                   argument & NV1BA0_PIO_VOICE_PAUSE_HANDLE);
+         voice_set_mask(d, (uint16_t)(argument & NV1BA0_PIO_VOICE_PAUSE_HANDLE),
+                        NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_PAUSED,
+                        (argument & NV1BA0_PIO_VOICE_PAUSE_ACTION) != 0);

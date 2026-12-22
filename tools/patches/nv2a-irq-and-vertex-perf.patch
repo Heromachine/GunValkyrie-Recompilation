@@ -1,0 +1,2074 @@
+diff --git a/src/nv2a/nv2a_core.c b/src/nv2a/nv2a_core.c
+index 422b646..8189411 100644
+--- a/src/nv2a/nv2a_core.c
++++ b/src/nv2a/nv2a_core.c
+@@ -28,6 +28,23 @@ NV2AState *nv2a_get_state(void) {
+     return g_nv2a;
+ }
+ 
++/* Called whenever the GPU's interrupt line is asserted, so the kernel can run
++ * the title's ISR at once instead of at its next 60 Hz poll. A NO_OPERATION
++ * notify stops the pusher until that ISR acknowledges it; polled, each one
++ * cost up to a vblank (GV_PROF: the PFIFO thread 93% stalled on them). */
++static void (*g_nv2a_irq_cb)(void *);
++static void *g_nv2a_irq_opaque;
++
++void nv2a_set_irq_callback(void (*cb)(void *), void *opaque)
++{
++    g_nv2a_irq_opaque = opaque;
++    __atomic_store_n(&g_nv2a_irq_cb, cb, __ATOMIC_RELEASE);
++}
++
++/* Vblank count and wake-up for FLIP_STALL (see nv2a_flip_wait_vblank). */
++static volatile LONG g_vblank_seq;
++static HANDLE g_vblank_event;
++
+ /* ============================================================
+  * IRQ aggregation (from xemu nv2a.c)
+  * ============================================================ */
+@@ -58,7 +75,10 @@ void nv2a_update_irq(NV2AState *d)
+     }
+ 
+     if (d->pmc.pending_interrupts && d->pmc.enabled_interrupts) {
++        void (*cb)(void *) = __atomic_load_n(&g_nv2a_irq_cb, __ATOMIC_ACQUIRE);
+         pci_irq_assert(PCI_DEVICE(d));
++        if (cb)
++            cb(g_nv2a_irq_opaque);
+     } else {
+         pci_irq_deassert(PCI_DEVICE(d));
+     }
+@@ -757,6 +777,80 @@ static uint32_t g_zpass_result;   /* samples since CLEAR_REPORT_VALUE */
+ #define M_SET_VIEWPORT_OFFSET   0x0A20
+ #define M_SET_VIEWPORT_SCALE    0x0AF0
+ 
++/* On hardware the pusher stops at FLIP_STALL until the CRTC has flipped,
++ * which happens at vblank; that is what holds a title to the display rate.
++ * Presenting at once let Gun Valkyrie's menus run at several hundred frames
++ * per second once NO_OPERATION notifies stopped stalling the pusher. Called
++ * from d3d8_PresentFrame(), which FLIP_STALL runs. Waits only when no
++ * vblank from nv2a_raise_vblank() has passed since the previous flip, so it
++ * caps the flip rate at the display rate without rounding a frame that took
++ * a little over one refresh up to two: waiting for the NEXT vblank every
++ * time held gameplay to 30, 20 or 15 fps and kept this thread idle for a
++ * third of the time. Bounded so a missing vblank source cannot stop the GPU.
++ * XBOXRECOMP_FLIP_VBLANK=0 turns it off. */
++void nv2a_flip_wait_vblank(void)
++{
++    NV2AState *d = g_nv2a;
++    static int on = -1;
++    static LONG last_flip_seq;
++    static ULONGLONG wait_ms;   /* waited for vblank since the last [FPS] line */
++    LONG seq;
++    ULONGLONG start;
++    if (on < 0) {
++        const char *e = getenv("XBOXRECOMP_FLIP_VBLANK");
++        on = !(e && e[0] == '0');
++        if (on && !g_vblank_event)
++            g_vblank_event = CreateEventA(NULL, FALSE, FALSE, NULL);
++    }
++    {
++        /* XBOXRECOMP_FPS_LOG=1: flips per second and the longest gap between
++         * two flips in that second, which shows a stutter an average hides. */
++        static int fps_log = -1;
++        static LARGE_INTEGER freq, last, since;
++        static unsigned flips;
++        static double worst;
++        LARGE_INTEGER now;
++        if (fps_log < 0) {
++            const char *e = getenv("XBOXRECOMP_FPS_LOG");
++            fps_log = e && e[0] == '1';
++            QueryPerformanceFrequency(&freq);
++        }
++        if (fps_log) {
++            QueryPerformanceCounter(&now);
++            if (last.QuadPart) {
++                double gap = (double)(now.QuadPart - last.QuadPart) * 1000.0 / freq.QuadPart;
++                if (gap > worst) worst = gap;
++            } else {
++                since = now;
++            }
++            last = now;
++            flips++;
++            if (now.QuadPart - since.QuadPart >= freq.QuadPart) {
++                fprintf(stderr, "[FPS] %.1f fps, worst frame %.1f ms, vblank wait %llu ms\n",
++                        flips * (double)freq.QuadPart / (now.QuadPart - since.QuadPart),
++                        worst, (unsigned long long)wait_ms);
++                wait_ms = 0;
++                since = now;
++                flips = 0;
++                worst = 0;
++            }
++        }
++    }
++    if (!on || !g_vblank_event || !d)
++        return;
++    seq = InterlockedCompareExchange(&g_vblank_seq, 0, 0);
++    if (seq == 0)
++        return;   /* no vblank source running */
++    if (seq == last_flip_seq) {
++        start = GetTickCount64();
++        while ((seq = InterlockedCompareExchange(&g_vblank_seq, 0, 0)) == last_flip_seq &&
++               !d->exiting && GetTickCount64() - start < 50)
++            WaitForSingleObject(g_vblank_event, 20);
++        wait_ms += GetTickCount64() - start;
++    }
++    last_flip_seq = seq;
++}
++
+ void pgraph_method(NV2AState *d, uint32_t subchannel,
+                    uint32_t method, uint32_t param)
+ {
+@@ -1257,11 +1351,31 @@ static volatile LONG g_pfifo_async_puts;
+ static volatile LONG g_pfifo_async_acked_puts;
+ static volatile LONG g_pfifo_async_throttles;
+ static LONG g_pfifo_async_max_pending_puts = 8;
++/* Microseconds from the performance counter. The worker idles and decodes
++ * in bursts far shorter than GetTickCount64's granularity under Wine, which
++ * undercounted its idle time by half. Counters below are in us. */
++static uint64_t pfifo_now_us(void)
++{
++    static LARGE_INTEGER freq;
++    LARGE_INTEGER now;
++    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
++    QueryPerformanceCounter(&now);
++    return (uint64_t)(now.QuadPart / freq.QuadPart) * 1000000u +
++           (uint64_t)(now.QuadPart % freq.QuadPart) * 1000000u / (uint64_t)freq.QuadPart;
++}
+ static volatile uint64_t g_pfifo_async_wait_ms;
+ static volatile uint64_t g_pfifo_async_wait_max_ms;
+ static volatile uint64_t g_pfifo_async_decode_ms;
+ static volatile LONG g_pfifo_async_wakes;
+ static volatile LONG g_pfifo_async_batches;
++/* Set whenever g_pfifo_async_acked_puts advances, so a throttled PUT writer
++ * wakes as soon as the worker catches up instead of on its next Sleep(1). */
++static HANDLE g_pfifo_async_ack_event;
++static volatile uint64_t g_pfifo_async_idle_nop_ms, g_pfifo_async_idle_empty_ms;
++/* Hand-off cost, in us: from the PUT write that woke an idle worker to the
++ * worker running (latency), and from then until it ran dry (busy). */
++static volatile uint64_t g_pfifo_kick_us;
++static volatile uint64_t g_pfifo_wake_lat_us, g_pfifo_wake_busy_us, g_pfifo_wake_n;
+ 
+ /* MMIO producer and PFIFO consumer exchange the pointers without holding the
+  * decoder lock. A release when publishing GET also orders completed methods
+@@ -1319,6 +1433,126 @@ const uint8_t *nv2a_get_guest_ram(uint32_t *out_size)
+  * address wraps modulo the installed RAM -- the same wrap the launcher's
+  * mirror views model on the CPU side. Masking here rather than rejecting keeps
+  * a legitimately wrapped pointer working instead of aborting the frame. */
++/* ── Vertex buffer snapshots ─────────────────────────────────────────────
++ *
++ * XDK D3D's VertexBuffer Lock waits until the GPU is idle when the buffer is
++ * still bound (BlockOnResource), so the title can rewrite memory that queued
++ * draws have not read yet. Titles that refill one shared buffer per object
++ * (Gun Valkyrie's spiders: 5,000-12,000 locks a second) then run in lock
++ * step with the PFIFO worker. Instead, the title side can copy the buffer as
++ * it is (nv2a_vbsnap_push) and tag the copy with the PUT it is about to
++ * write: every draw before that point in the push buffer is a draw that
++ * would have read the old bytes. The worker reads vertex data for those
++ * draws from the copy (nv2a_vbsnap_lookup) and drops it once GET reaches
++ * the tag, which is exactly the boundary between draws issued before and
++ * after the Lock. Single producer (the D3D thread), single consumer (the
++ * worker); the entry is published before the PUT that makes its draws
++ * visible, so the worker cannot pass the tag first. */
++#define VBSNAP_ENTRIES 4096u
++#define VBSNAP_RING (32u * 1024u * 1024u)
++typedef struct {
++    uint32_t phys, size, retire_put, data_off, data_end;
++} VbSnap;
++static VbSnap g_vbsnap[VBSNAP_ENTRIES];
++static volatile LONG g_vbsnap_head, g_vbsnap_tail;   /* entry indices, mod VBSNAP_ENTRIES */
++static uint8_t *g_vbsnap_data;
++static volatile LONG g_vbsnap_data_free;              /* consumer's free-up-to offset */
++static uint32_t g_vbsnap_data_tail;                   /* producer's next offset */
++static volatile LONG g_vbsnap_pushes, g_vbsnap_full, g_vbsnap_retired, g_vbsnap_hits;
++static volatile LONG g_vbsnap_big, g_vbsnap_big_kb;   /* refused: larger than RING/8 */
++static volatile LONG64 g_vbsnap_bytes;
++
++/* 0 if the copy was queued; nonzero if the caller must wait as before. */
++int nv2a_vbsnap_push(uint32_t phys, uint32_t size, uint32_t retire_put)
++{
++    LONG head = InterlockedCompareExchange(&g_vbsnap_head, 0, 0);
++    LONG tail = g_vbsnap_tail;
++    uint32_t off, free_at;
++    if (!g_guest_ram || !size || (uint64_t)phys + size > g_guest_ram_size)
++        return 1;
++    phys &= g_guest_ram_size - 1;
++    if (!g_vbsnap_data) {
++        g_vbsnap_data = (uint8_t *)VirtualAlloc(NULL, VBSNAP_RING, MEM_COMMIT | MEM_RESERVE,
++                                                PAGE_READWRITE);
++        if (!g_vbsnap_data) return 1;
++    }
++    if (size > VBSNAP_RING / 8) {
++        InterlockedIncrement(&g_vbsnap_big);
++        g_vbsnap_big_kb = (LONG)(size / 1024);
++        return 1;
++    }
++    if ((uint32_t)(tail - head) >= VBSNAP_ENTRIES - 1) {
++        InterlockedIncrement(&g_vbsnap_full);
++        return 1;
++    }
++    /* Data ring: [free_at, tail) is in use. With no entries pending, all
++     * of it is free. */
++    free_at = (uint32_t)InterlockedCompareExchange(&g_vbsnap_data_free, 0, 0);
++    off = g_vbsnap_data_tail;
++    if (tail == head) {
++        /* Nothing pending: the worker has stopped writing the free marker
++         * (it only does while retiring), so restart the ring. */
++        InterlockedExchange(&g_vbsnap_data_free, 0);
++        off = 0;
++    } else if (off >= free_at) {
++        if (off + size > VBSNAP_RING) {
++            if (size >= free_at) { InterlockedIncrement(&g_vbsnap_full); return 1; }
++            off = 0;
++        }
++    } else if (off + size >= free_at) {
++        InterlockedIncrement(&g_vbsnap_full);
++        return 1;
++    }
++    memcpy(g_vbsnap_data + off, g_guest_ram + phys, size);
++    VbSnap *e = &g_vbsnap[tail % VBSNAP_ENTRIES];
++    e->phys = phys;
++    e->size = size;
++    e->retire_put = retire_put;
++    e->data_off = off;
++    e->data_end = off + size;
++    g_vbsnap_data_tail = off + size;
++    InterlockedExchange(&g_vbsnap_tail, tail + 1);   /* publish */
++    InterlockedIncrement(&g_vbsnap_pushes);
++    g_vbsnap_bytes += size;
++    return 0;
++}
++
++/* Worker: vertex data for [addr, addr+len) from the oldest pending copy that
++ * holds it, or NULL to read guest memory. */
++const uint8_t *nv2a_vbsnap_lookup(uint32_t addr, size_t len)
++{
++    LONG head = g_vbsnap_head;
++    LONG tail = InterlockedCompareExchange(&g_vbsnap_tail, 0, 0);
++    if (head == tail || !g_guest_ram_size)
++        return NULL;
++    addr &= g_guest_ram_size - 1;   /* as tex_guest_span() wraps it */
++    for (LONG i = head; i != tail; i++) {
++        const VbSnap *e = &g_vbsnap[i % VBSNAP_ENTRIES];
++        if (addr >= e->phys && (uint64_t)addr + len <= (uint64_t)e->phys + e->size) {
++            InterlockedIncrement(&g_vbsnap_hits);
++            return g_vbsnap_data + e->data_off + (addr - e->phys);
++        }
++    }
++    return NULL;
++}
++
++/* Worker, before each push buffer word: drop the copies whose tag GET has
++ * reached. */
++static inline void vbsnap_retire(uint32_t get)
++{
++    LONG head = g_vbsnap_head;
++    if (head == g_vbsnap_tail)
++        return;
++    LONG tail = InterlockedCompareExchange(&g_vbsnap_tail, 0, 0);
++    while (head != tail && g_vbsnap[head % VBSNAP_ENTRIES].retire_put == get) {
++        InterlockedExchange(&g_vbsnap_data_free,
++                            (LONG)g_vbsnap[head % VBSNAP_ENTRIES].data_end);
++        head++;
++        InterlockedExchange(&g_vbsnap_head, head);
++        InterlockedIncrement(&g_vbsnap_retired);
++    }
++}
++
+ static inline uint32_t pb_read32(uint32_t phys)
+ {
+     return *(const uint32_t *)(g_guest_ram + (phys & (g_guest_ram_size - 1)));
+@@ -1427,6 +1661,8 @@ static void pfifo_pull(NV2AState *d, uint32_t channel, const char *source)
+ 
+     while (methods < PFIFO_METHOD_BUDGET &&
+            words_this_call < PFIFO_WORD_BUDGET) {
++        if (channel == 0)
++            vbsnap_retire(get);   /* before each word, so it sees every boundary */
+         /* The producer may wrap or advance PUT while the async worker is
+          * decoding. Hardware observes the live pointer; retaining the PUT
+          * from entry can make GET chase a target that is no longer current. */
+@@ -1568,15 +1804,38 @@ static void pgraph_wake_pusher(NV2AState *d)
+ static DWORD WINAPI pfifo_async_worker(LPVOID opaque)
+ {
+     NV2AState *d = (NV2AState *)opaque;
++    bool idle_on_nop = false;
+     while (!d->exiting) {
+         InterlockedExchange(&g_pfifo_async_stage, 0);
++        ULONGLONG idle_start = pfifo_now_us();
+         DWORD result = WaitForSingleObject(d->pfifo.work_event, INFINITE);
++        /* Idle time, split by why: a NO_OPERATION notify waiting for the
++         * driver's interrupt handler, or nothing queued. */
++        __atomic_fetch_add(idle_on_nop ? &g_pfifo_async_idle_nop_ms
++                                       : &g_pfifo_async_idle_empty_ms,
++                           pfifo_now_us() - idle_start, __ATOMIC_RELAXED);
++        idle_on_nop = false;
+         if (result != WAIT_OBJECT_0 || d->exiting) break;
+         InterlockedIncrement(&g_pfifo_async_wakes);
+         InterlockedExchange(&g_pfifo_async_stage, 1);
++        uint64_t woke_us = pfifo_now_us();
++        uint64_t kick_us = __atomic_load_n(&g_pfifo_kick_us, __ATOMIC_RELAXED);
++        bool from_kick = kick_us >= idle_start && kick_us <= woke_us;
++        if (from_kick) {
++            __atomic_fetch_add(&g_pfifo_wake_lat_us, woke_us - kick_us, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&g_pfifo_wake_n, 1, __ATOMIC_RELAXED);
++        }
+ 
+         for (;;) {
+-            bool did_work = false;
++            bool did_work = false, caught_up = true;
++            idle_on_nop = false;
++            /* Every PUT counted by now was stored before its count, so the
++             * pointers loaded below include it: once each channel's GET
++             * reaches them, all of these PUTs are consumed. Acknowledging
++             * per pass, not only once the queue runs dry, keeps the writer
++             * feeding the worker while it works; before, the two mostly
++             * took turns. */
++            LONG puts_seen = InterlockedCompareExchange(&g_pfifo_async_puts, 0, 0);
+             qemu_mutex_lock(&d->pfifo.lock);
+             for (uint32_t channel = 0; channel < NV2A_USER_NUM_CHANNELS;
+                  channel++) {
+@@ -1591,10 +1850,10 @@ static DWORD WINAPI pfifo_async_worker(LPVOID opaque)
+                 InterlockedExchange(&g_pfifo_async_channel, (LONG)channel);
+                 InterlockedExchange(&g_pfifo_async_stage, 2);
+                 if (g_guest_ram) {
+-                    ULONGLONG decode_start = GetTickCount64();
++                    ULONGLONG decode_start = pfifo_now_us();
+                     pfifo_pull(d, channel, "WORKER");
+                     __atomic_fetch_add(&g_pfifo_async_decode_ms,
+-                                       GetTickCount64() - decode_start,
++                                       pfifo_now_us() - decode_start,
+                                        __ATOMIC_RELAXED);
+                 } else {
+                     pfifo_store(&d->user.dma_get[channel], put);
+@@ -1603,14 +1862,35 @@ static DWORD WINAPI pfifo_async_worker(LPVOID opaque)
+                 }
+                 InterlockedIncrement(&g_pfifo_async_batches);
+                 InterlockedExchange(&g_pfifo_async_stage, 3);
++                if (pfifo_load(&d->user.dma_get[channel]) != put)
++                    caught_up = false;
++            }
++            /* A channel skipped above for a NO_OPERATION stall still has
++             * commands queued: not caught up, and idle for the stall. */
++            if (pgraph_nop_stalled(d)) {
++                for (uint32_t channel = 0; channel < NV2A_USER_NUM_CHANNELS; channel++)
++                    if (pfifo_load(&d->user.dma_get[channel]) !=
++                        pfifo_load(&d->user.dma_put[channel])) {
++                        caught_up = false;
++                        idle_on_nop = true;
++                    }
+             }
+             qemu_mutex_unlock(&d->pfifo.lock);
+             InterlockedExchange(&g_pfifo_async_stage, 4);
+             if (!did_work) {
+                 InterlockedExchange(&g_pfifo_async_acked_puts,
+                     InterlockedCompareExchange(&g_pfifo_async_puts, 0, 0));
++                if (g_pfifo_async_ack_event) SetEvent(g_pfifo_async_ack_event);
++                if (from_kick)
++                    __atomic_fetch_add(&g_pfifo_wake_busy_us, pfifo_now_us() - woke_us,
++                                       __ATOMIC_RELAXED);
+                 break;
+             }
++            if (caught_up && puts_seen -
++                    InterlockedCompareExchange(&g_pfifo_async_acked_puts, 0, 0) > 0) {
++                InterlockedExchange(&g_pfifo_async_acked_puts, puts_seen);
++                if (g_pfifo_async_ack_event) SetEvent(g_pfifo_async_ack_event);
++            }
+             Sleep(0);
+         }
+     }
+@@ -1622,8 +1902,40 @@ static DWORD WINAPI pfifo_async_watchdog(LPVOID opaque)
+     NV2AState *d = (NV2AState *)opaque;
+     uint64_t previous_wait_ms = 0;
+     uint64_t previous_decode_ms = 0;
++    uint64_t previous_idle_nop_ms = 0, previous_idle_empty_ms = 0;
+     while (!d->exiting) {
+         Sleep(5000);
++        {
++            uint64_t nop = __atomic_load_n(&g_pfifo_async_idle_nop_ms, __ATOMIC_RELAXED);
++            uint64_t empty = __atomic_load_n(&g_pfifo_async_idle_empty_ms, __ATOMIC_RELAXED);
++            fprintf(stderr, "[PFIFO ASYNC] worker idle_ms: nop_stall=%llu empty=%llu\n",
++                    (unsigned long long)(nop - previous_idle_nop_ms) / 1000,
++                    (unsigned long long)(empty - previous_idle_empty_ms) / 1000);
++            previous_idle_nop_ms = nop;
++            previous_idle_empty_ms = empty;
++            static uint64_t pn, pl, pb;
++            uint64_t n = g_pfifo_wake_n, l = g_pfifo_wake_lat_us, b = g_pfifo_wake_busy_us;
++            if (n > pn)
++                fprintf(stderr, "[PFIFO ASYNC] kicks that woke the worker: %llu, "
++                        "wake latency avg %.1f us, busy until dry avg %.1f us\n",
++                        (unsigned long long)(n - pn), (double)(l - pl) / (n - pn),
++                        (double)(b - pb) / (n - pn));
++            pn = n; pl = l; pb = b;
++            static LONG ppush, pfull, pret, phit, pbig;
++            static LONG64 pbytes;
++            LONG pu = g_vbsnap_pushes, fu = g_vbsnap_full, re = g_vbsnap_retired, hi = g_vbsnap_hits;
++            LONG64 by = g_vbsnap_bytes;
++            if (pu != ppush || fu != pfull || g_vbsnap_big != pbig)
++                fprintf(stderr, "[VBSNAP] %ld copies (%.1f MB), %ld retired, %ld reads, "
++                        "%ld fell back to waiting (ring full), %ld too big (last %ld KB), "
++                        "%ld pending\n",
++                        (long)(pu - ppush), (double)(by - pbytes) / 1048576.0,
++                        (long)(re - pret), (long)(hi - phit), (long)(fu - pfull),
++                        (long)(g_vbsnap_big - pbig), (long)g_vbsnap_big_kb,
++                        (long)(g_vbsnap_tail - g_vbsnap_head));
++            pbig = g_vbsnap_big;
++            ppush = pu; pfull = fu; pret = re; phit = hi; pbytes = by;
++        }
+         uint64_t wait_ms = __atomic_load_n(&g_pfifo_async_wait_ms,
+                                            __ATOMIC_RELAXED);
+         uint64_t decode_ms = __atomic_load_n(&g_pfifo_async_decode_ms,
+@@ -1637,10 +1949,10 @@ static DWORD WINAPI pfifo_async_watchdog(LPVOID opaque)
+                 (long)InterlockedCompareExchange(&g_pfifo_async_throttles, 0, 0),
+                 (long)InterlockedCompareExchange(&g_pfifo_async_wakes, 0, 0),
+                 (long)InterlockedCompareExchange(&g_pfifo_async_batches, 0, 0),
+-                (unsigned long long)(wait_ms - previous_wait_ms),
+-                (unsigned long long)(decode_ms - previous_decode_ms),
++                (unsigned long long)(wait_ms - previous_wait_ms) / 1000,
++                (unsigned long long)(decode_ms - previous_decode_ms) / 1000,
+                 (unsigned long long)__atomic_load_n(
+-                    &g_pfifo_async_wait_max_ms, __ATOMIC_RELAXED),
++                    &g_pfifo_async_wait_max_ms, __ATOMIC_RELAXED) / 1000,
+                 (long)InterlockedCompareExchange(&g_pfifo_async_stage, 0, 0),
+                 (long)InterlockedCompareExchange(&g_pfifo_async_channel, 0, 0),
+                 pfifo_load(&d->user.dma_get[0]),
+@@ -1709,6 +2021,7 @@ void user_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
+             uint32_t old_put = pfifo_load(&d->user.dma_put[channel]);
+             pfifo_store(&d->user.dma_put[channel], new_put);
+             LONG put_seq = InterlockedIncrement(&g_pfifo_async_puts);
++            __atomic_store_n(&g_pfifo_kick_us, pfifo_now_us(), __ATOMIC_RELAXED);
+             if (pfifo_deep_trace_enabled() && new_put < old_put) {
+                 static LONG wraps_logged;
+                 if (InterlockedIncrement(&wraps_logged) <= 8192)
+@@ -1722,13 +2035,17 @@ void user_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
+                     &g_pfifo_async_acked_puts, 0, 0) >=
+                     g_pfifo_async_max_pending_puts) {
+                 InterlockedIncrement(&g_pfifo_async_throttles);
+-                ULONGLONG wait_start = GetTickCount64();
++                ULONGLONG wait_start = pfifo_now_us();
+                 while (!d->exiting &&
+                        put_seq - InterlockedCompareExchange(
+                            &g_pfifo_async_acked_puts, 0, 0) >=
+-                           g_pfifo_async_max_pending_puts)
+-                    Sleep(1);
+-                uint64_t elapsed = GetTickCount64() - wait_start;
++                           g_pfifo_async_max_pending_puts) {
++                    if (g_pfifo_async_ack_event)
++                        WaitForSingleObject(g_pfifo_async_ack_event, 1);
++                    else
++                        Sleep(1);
++                }
++                uint64_t elapsed = pfifo_now_us() - wait_start;
+                 __atomic_fetch_add(&g_pfifo_async_wait_ms, elapsed,
+                                    __ATOMIC_RELAXED);
+                 uint64_t old_max = __atomic_load_n(&g_pfifo_async_wait_max_ms,
+@@ -1970,6 +2287,9 @@ void nv2a_raise_vblank(void)
+     NV2AState *d = g_nv2a;
+     if (!d) return;
+ 
++    InterlockedIncrement(&g_vblank_seq);
++    if (g_vblank_event) SetEvent(g_vblank_event);
++
+     /* Only the PCRTC-level bit is ours to set. nv2a_update_irq derives
+      * PMC_INTR_0's PCRTC bit from (pcrtc.pending & pcrtc.enabled), so setting
+      * it here as well would both duplicate that and bypass the enable gate --
+@@ -2038,6 +2358,8 @@ NV2AState *nv2a_init_standalone(uint8_t *vram_ptr, uint32_t vram_size,
+                 g_pfifo_async_max_pending_puts = (LONG)limit;
+         }
+         d->pfifo.work_event = CreateEventA(NULL, FALSE, FALSE, NULL);
++        if (!getenv("XBOXRECOMP_PFIFO_ACK_POLL"))
++            g_pfifo_async_ack_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+         if (d->pfifo.work_event) {
+             g_pfifo_async_enabled = true;
+             d->pfifo.thread.thread = CreateThread(NULL, 0,
+diff --git a/src/nv2a/nv2a_pgraph_d3d11.c b/src/nv2a/nv2a_pgraph_d3d11.c
+index 287bb85..3e0b8e3 100644
+--- a/src/nv2a/nv2a_pgraph_d3d11.c
++++ b/src/nv2a/nv2a_pgraph_d3d11.c
+@@ -59,6 +59,12 @@ static int pgraph_vshdump_on(void)
+ /* D3D8 device — we include the full header for COM vtable access */
+ #include "../d3d/d3d8_xbox.h"
+ extern IDirect3DDevice8 *xbox_GetD3DDevice(void);
++/* Ring-buffer draws without the DrawPrimitiveUP copy (d3d8_device.c). */
++extern void *d3d8_up_ring_map(UINT size, UINT *offset);
++extern void d3d8_up_ring_unmap(void);
++extern HRESULT d3d8_draw_up_ring(D3DPRIMITIVETYPE PrimitiveType, UINT PrimitiveCount,
++                                 UINT offset, UINT stride, uint16_t const_mask,
++                                 UINT const_offset, UINT const_stride);
+ 
+ /* d3d8_internal.h defines COBJMACROS before its own <d3d11.h> include, which
+  * is what turns on the ID3D11Foo_Bar(...) call-style macros used throughout
+@@ -70,6 +76,13 @@ extern IDirect3DDevice8 *xbox_GetD3DDevice(void);
+  * error until the order was fixed here, not there). */
+ #include "../d3d/d3d8_internal.h"
+ #include <d3dcompiler.h>
++/* Per-vertex inputs in the title's own format for the next draw
++ * (d3d/d3d8_vsh.c); mask 0 clears. */
++extern void d3d8_vsh_set_native_layout(uint16_t mask, const uint8_t *fmt, const uint16_t *off);
++/* D3DCompile with the on-disk bytecode cache (d3d/d3d8_vsh.c). */
++extern HRESULT xbox_d3d_compile_cached(const char *src, SIZE_T len, const char *name,
++                                       const char *entry, const char *target, UINT flags,
++                                       ID3DBlob **code, ID3DBlob **errors);
+ #pragma comment(lib, "d3dcompiler.lib")
+ 
+ /* NV2A programmable vertex shader translator (microcode -> HLSL). See the
+@@ -770,6 +783,17 @@ static void decode_attr_floats(const uint8_t *vbase, const uint32_t byte_offset[
+         nv2a_vtx_decode_cmp(packed, out);
+         return;
+     }
++    /* Float components are the common case and need no conversion: copy
++     * them as is (size is 4 for F) and default the rest. */
++    if (format == NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_F) {
++        switch (count) {
++        case 1: memcpy(out, p, 4);  out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f; return;
++        case 2: memcpy(out, p, 8);  out[2] = 0.0f; out[3] = 1.0f; return;
++        case 3: memcpy(out, p, 12); out[3] = 1.0f; return;
++        case 4: memcpy(out, p, 16); return;
++        default: break;
++        }
++    }
+     for (uint32_t c = 0; c < 4; c++) {
+         out[c] = (c < count) ? read_component_as_float(format, p + c * size)
+                               : (c == 3 ? 1.0f : 0.0f);
+@@ -1139,17 +1163,322 @@ static uint32_t compute_vsh_vertex_layout(uint16_t inputs_read, uint32_t dst_off
+  * decode_diffuse_color() the fixed-function path uses -- into the active
+  * shader's expected input layout at `dst`. Only the destination packing
+  * differs from the legacy 2D path; the source decode is unchanged. */
+-static void convert_vsh_vertex(const uint8_t *src_vb, const uint32_t src_offset[16],
+-                                uint16_t inputs_read, uint8_t *dst)
++/* Per-draw packing plan for convert_vsh_vertex(): the input slots the program
++ * reads, in order, with their packed size. Looking the formats up once per
++ * draw instead of once per slot per vertex, and copying a known size, keeps
++ * the per-vertex loop out of the CRT (a variable-size memcpy was a library
++ * call per attribute: ~20% of the PFIFO thread in GV_PROF captures). */
++/* With allow_const, inputs the title left out of the vertex stream (one
++ * constant value for the whole draw) are marked in const_mask and packed
++ * once, at off[] within a cstride-byte block, instead of in every vertex:
++ * see d3d8_draw_up_ring(). The rest are packed at off[] in vstride-byte
++ * vertices. Without it every input is per vertex, in input order. */
++typedef struct {
++    uint8_t n;
++    uint8_t slot[16];
++    uint8_t size[16];
++    uint8_t color[16];
++    uint16_t off[16];
++    uint16_t const_mask;
++    uint32_t vstride, cstride;
++} VshPackPlan;
++
++static void vsh_pack_plan(uint16_t inputs_read, VshPackPlan *plan, int allow_const)
+ {
+-    uint32_t dst_off = 0;
++    plan->n = 0;
++    plan->const_mask = 0;
++    plan->vstride = plan->cstride = 0;
+     for (int i = 0; i < 16; i++) {
+         if (!(inputs_read & (1u << i)))
+             continue;
+         DXGI_FORMAT fmt = d3d8_vsh_default_input_format(i);
+-        UINT size = d3d8_vsh_input_format_size(fmt);
++        int k = plan->n++;
++        plan->slot[k] = (uint8_t)i;
++        plan->size[k] = (uint8_t)d3d8_vsh_input_format_size(fmt);
++        plan->color[k] = fmt == DXGI_FORMAT_R8G8B8A8_UNORM;
++        if (allow_const && g_pg.vattr[i].count == 0 && !plan->color[k] && plan->size[k] == 16) {
++            plan->const_mask |= (uint16_t)(1u << i);
++            plan->off[k] = (uint16_t)plan->cstride;
++            plan->cstride += plan->size[k];
++        } else {
++            plan->off[k] = (uint16_t)plan->vstride;
++            plan->vstride += plan->size[k];
++        }
++    }
++}
+ 
+-        if (fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
++/* The constant block for a plan with const_mask set. */
++static void vsh_write_constants(const VshPackPlan *plan, uint8_t *dst)
++{
++    for (int k = 0; k < plan->n; k++)
++        if (plan->const_mask & (1u << plan->slot[k]))
++            memcpy(dst + plan->off[k], g_pg.inline_value[plan->slot[k]], 16);
++}
++
++/* Can the input assembler read this draw's packed source vertices as they
++ * are? Every per-vertex input the shader reads must be a format DXGI has
++ * with NV2A's meaning: float x1-4, UB_D3D x4 as B8G8R8A8_UNORM (the same
++ * B<->R swap decode_attr_floats() does) or x1/x2, UB_OGL x1/x2/x4, at a
++ * 4-byte aligned offset. Missing components default to (0,0,0,1) in the
++ * input assembler as in decode_attr_floats(). Then the draw is one copy of
++ * the source instead of a decode of every slot (up to 40% of the PFIFO
++ * thread in Gun Valkyrie's busy scenes). XBOXRECOMP_VTX_NATIVE=0 off. */
++static int vsh_native_layout(uint16_t vin, const VshPackPlan *plan,
++                             const uint32_t byte_offset[16], uint32_t stride,
++                             uint16_t *mask, uint8_t fmt[16], uint16_t off[16])
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("XBOXRECOMP_VTX_NATIVE");
++        on = !(e && e[0] == '0');
++    }
++    if (!on || stride == 0 || stride > 2048 || (stride & 3))
++        return 0;
++    *mask = 0;
++    for (int i = 0; i < 16; i++) {
++        if (!((vin >> i) & 1) || ((plan->const_mask >> i) & 1))
++            continue;
++        const NV2AVtxAttr *a = &g_pg.vattr[i];
++        uint32_t o = byte_offset[i], bytes;
++        uint8_t f;
++        if (a->count == 0 || (o & 3))
++            return 0;
++        switch (a->format) {
++        case NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_F:
++            if (a->size && a->size != 4) return 0;
++            f = a->count == 1 ? DXGI_FORMAT_R32_FLOAT : a->count == 2 ? DXGI_FORMAT_R32G32_FLOAT :
++                a->count == 3 ? DXGI_FORMAT_R32G32B32_FLOAT : a->count == 4 ?
++                DXGI_FORMAT_R32G32B32A32_FLOAT : 0;
++            bytes = a->count * 4;
++            break;
++        case NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_UB_D3D:
++        case NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_UB_OGL:
++            if (a->size && a->size != 1) return 0;
++            f = a->count == 1 ? DXGI_FORMAT_R8_UNORM : a->count == 2 ? DXGI_FORMAT_R8G8_UNORM :
++                a->count == 4 ? (a->format == NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_UB_D3D ?
++                                 DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM) : 0;
++            bytes = a->count;
++            break;
++        default:
++            return 0;
++        }
++        if (!f || o + bytes > stride)
++            return 0;
++        fmt[i] = f;
++        off[i] = (uint16_t)o;
++        *mask |= (uint16_t)(1u << i);
++    }
++    return *mask != 0;
++}
++
++/* One draw's conversion: source vertices (packed per compute_vertex_layout())
++ * into the shader's layout. Output vertex i reads source vertex i, or for
++ * QUADS the corner of quad i/6 that triangle-list position i%6 names. */
++typedef struct {
++    const uint8_t *base;
++    uint32_t stride_bytes;
++    const uint32_t *byte_offset;
++    const VshPackPlan *plan;
++    uint8_t *dst;
++    uint32_t dst_stride;
++    int is_quads;
++} VshConvertJob;
++
++static inline uint32_t vsh_src_index(const VshConvertJob *j, uint32_t i)
++{
++    static const uint8_t corner[6] = {0, 1, 2, 0, 2, 3};
++    return j->is_quads ? (i / 6) * 4 + corner[i % 6] : i;
++}
++
++static void convert_vsh_vertex(const uint8_t *src_vb, const uint32_t src_offset[16],
++                                const VshPackPlan *plan, uint8_t *dst);
++
++/* Convert output vertices [lo, hi) one input slot at a time into dst, which
++ * holds vertex lo first. A slot the title left out of the stream is the same
++ * constant for every vertex, and a float slot is a copy plus the (0,0,0,1)
++ * defaults; only other formats take the per-vertex decoder. */
++static int pgraph_profile_on(void);
++
++/* XBOXRECOMP_PGRAPH_PROFILE: slot-vertices through each path below
++ * (color / CMP / other-size, constant, float, decoded), and the formats
++ * that took the decoder. Helper threads add to them too, so approximate. */
++static volatile LONG g_cvt_slow_color, g_cvt_slow_cmp, g_cvt_slow_size, g_cvt_const,
++                     g_cvt_float, g_cvt_decode;
++static volatile LONG g_cvt_decode_fmt[16];
++
++static void convert_vsh_cols(const VshConvertJob *j, uint8_t *dst, uint32_t lo, uint32_t hi)
++{
++    int prof = pgraph_profile_on();
++    for (int k = 0; k < j->plan->n; k++) {
++        int s = j->plan->slot[k];
++        UINT size = j->plan->size[k];
++        const NV2AVtxAttr *a = &g_pg.vattr[s];
++        uint8_t *d = dst + j->plan->off[k];
++
++        if (j->plan->const_mask & (1u << s))
++            continue;   /* written once, by vsh_write_constants() */
++        if (j->plan->color[k] || size != 16 ||
++            (a->count && a->format == NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_CMP)) {
++            /* Uncommon layouts: the general per-vertex path for this slot. */
++            if (prof) {
++                volatile LONG *c = j->plan->color[k] ? &g_cvt_slow_color :
++                                   size != 16 ? &g_cvt_slow_size : &g_cvt_slow_cmp;
++                InterlockedExchangeAdd(c, (LONG)(hi - lo));
++            }
++            VshPackPlan one;
++            memset(&one, 0, sizeof(one));
++            one.n = 1;
++            one.slot[0] = (uint8_t)s;
++            one.size[0] = (uint8_t)size;
++            one.color[0] = j->plan->color[k];
++            one.vstride = size;
++            for (uint32_t i = lo; i < hi; i++)
++                convert_vsh_vertex(j->base + (size_t)vsh_src_index(j, i) * j->stride_bytes,
++                                   j->byte_offset, &one, d + (size_t)(i - lo) * j->dst_stride);
++        } else if (a->count == 0) {
++            float v[4];
++            if (prof) InterlockedExchangeAdd(&g_cvt_const, (LONG)(hi - lo));
++            memcpy(v, g_pg.inline_value[s], sizeof(v));
++            for (uint32_t i = lo; i < hi; i++)
++                memcpy(d + (size_t)(i - lo) * j->dst_stride, v, 16);
++        } else if (a->format == NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_F && a->count <= 4) {
++            const uint8_t *src = j->base + j->byte_offset[s];
++            uint32_t n = a->count;
++            if (prof) InterlockedExchangeAdd(&g_cvt_float, (LONG)(hi - lo));
++            for (uint32_t i = lo; i < hi; i++) {
++                const uint8_t *p = src + (size_t)vsh_src_index(j, i) * j->stride_bytes;
++                float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
++                switch (n) {
++                case 1: memcpy(v, p, 4);  break;
++                case 2: memcpy(v, p, 8);  break;
++                case 3: memcpy(v, p, 12); break;
++                default: memcpy(v, p, 16); break;
++                }
++                memcpy(d + (size_t)(i - lo) * j->dst_stride, v, 16);
++            }
++        } else {
++            if (prof) {
++                InterlockedExchangeAdd(&g_cvt_decode, (LONG)(hi - lo));
++                InterlockedExchangeAdd(&g_cvt_decode_fmt[a->format & 15], (LONG)(hi - lo));
++            }
++            for (uint32_t i = lo; i < hi; i++) {
++                float v[4];
++                memcpy(v, g_pg.inline_value[s], sizeof(v));
++                decode_attr_floats(j->base + (size_t)vsh_src_index(j, i) * j->stride_bytes,
++                                   j->byte_offset, s, v);
++                memcpy(d + (size_t)(i - lo) * j->dst_stride, v, 16);
++            }
++        }
++    }
++}
++
++/* Slot-at-a-time writes land 16 bytes apart at the vertex stride. Into the
++ * mapped vertex buffer, which is write-combined GPU-visible memory, that
++ * scatter defeats write combining, so blocks are built in a cached stack
++ * buffer and copied over in one sequential pass. */
++static void convert_vsh_range(const VshConvertJob *j, uint32_t lo, uint32_t hi)
++{
++    _Alignas(16) uint8_t block[16384];
++    uint32_t per = j->dst_stride ? (uint32_t)(sizeof(block) / j->dst_stride) : 0;
++    if (per == 0) {
++        convert_vsh_cols(j, j->dst + (size_t)lo * j->dst_stride, lo, hi);
++        return;
++    }
++    for (uint32_t b = lo; b < hi; b += per) {
++        uint32_t e = hi - b < per ? hi : b + per;
++        convert_vsh_cols(j, block, b, e);
++        memcpy(j->dst + (size_t)b * j->dst_stride, block, (size_t)(e - b) * j->dst_stride);
++    }
++}
++
++/* Large draws are split across a few helper threads; the GPU thread converts
++ * the first slice and waits for the rest. Each helper is handed exactly one
++ * slice per wake and the GPU thread waits for all of them before the next
++ * draw, so no helper can pick up work from a draw it was not given. Slices
++ * write disjoint output vertices and only read state the GPU thread does not
++ * change until the draw is done. XBOXRECOMP_VTX_THREADS sets the helper
++ * count (0 converts inline). */
++#define VSH_SLICE_MIN 256
++#define VSH_PARALLEL_MIN 512
++#define VSH_MAX_HELPERS 7
++typedef struct {
++    HANDLE wake;
++    const VshConvertJob *job;
++    uint32_t lo, hi;
++} VshHelper;
++static VshHelper g_vsh_helper[VSH_MAX_HELPERS];
++static volatile LONG g_vsh_pending;
++static HANDLE g_vsh_done_event;
++static int g_vsh_helpers = -1;
++
++static DWORD WINAPI vsh_helper_thread(LPVOID arg)
++{
++    VshHelper *h = (VshHelper *)arg;
++    for (;;) {
++        WaitForSingleObject(h->wake, INFINITE);
++        convert_vsh_range(h->job, h->lo, h->hi);
++        if (InterlockedDecrement(&g_vsh_pending) == 0)
++            SetEvent(g_vsh_done_event);
++    }
++    return 0;
++}
++
++static void vsh_pool_init(void)
++{
++    const char *e = getenv("XBOXRECOMP_VTX_THREADS");
++    int n = e ? atoi(e) : 3;
++    if (n < 0) n = 0;
++    if (n > VSH_MAX_HELPERS) n = VSH_MAX_HELPERS;
++    g_vsh_done_event = CreateEventA(NULL, FALSE, FALSE, NULL);
++    g_vsh_helpers = 0;
++    if (!g_vsh_done_event)
++        return;
++    for (int i = 0; i < n; i++) {
++        VshHelper *h = &g_vsh_helper[g_vsh_helpers];
++        h->wake = CreateEventA(NULL, FALSE, FALSE, NULL);
++        HANDLE th = h->wake ? CreateThread(NULL, 0, vsh_helper_thread, h, 0, NULL) : NULL;
++        if (!th) {
++            if (h->wake) CloseHandle(h->wake);
++            break;
++        }
++        CloseHandle(th);
++        g_vsh_helpers++;
++    }
++    fprintf(stderr, "[PGRAPH-D3D11] vertex conversion helpers: %d\n", g_vsh_helpers);
++}
++
++static void convert_vsh_draw(const VshConvertJob *j, uint32_t count)
++{
++    if (g_vsh_helpers < 0)
++        vsh_pool_init();
++    uint32_t parts = count / VSH_SLICE_MIN;
++    if (parts > (uint32_t)g_vsh_helpers + 1) parts = (uint32_t)g_vsh_helpers + 1;
++    if (g_vsh_helpers == 0 || count < VSH_PARALLEL_MIN || parts < 2) {
++        convert_vsh_range(j, 0, count);
++        return;
++    }
++    uint32_t slice = (count + parts - 1) / parts;
++    InterlockedExchange(&g_vsh_pending, (LONG)(parts - 1));
++    for (uint32_t p = 1; p < parts; p++) {
++        VshHelper *h = &g_vsh_helper[p - 1];
++        h->job = j;
++        h->lo = p * slice;
++        h->hi = h->lo + slice < count ? h->lo + slice : count;
++        SetEvent(h->wake);
++    }
++    convert_vsh_range(j, 0, slice);
++    WaitForSingleObject(g_vsh_done_event, INFINITE);
++}
++
++static void convert_vsh_vertex(const uint8_t *src_vb, const uint32_t src_offset[16],
++                                const VshPackPlan *plan, uint8_t *dst)
++{
++    uint32_t dst_off = 0;
++    for (int k = 0; k < plan->n; k++) {
++        int i = plan->slot[k];
++        UINT size = plan->size[k];
++
++        if (plan->color[k]) {
+             /* Packed-color slot (diffuse/specular/back-specular). NV2A
+              * UB_D3D is already D3DCOLOR byte order (see decode_diffuse_
+              * color()'s comment) -- no repacking needed beyond what that
+@@ -1173,7 +1502,13 @@ static void convert_vsh_vertex(const uint8_t *src_vb, const uint32_t src_offset[
+             float f4[4];
+             memcpy(f4, g_pg.inline_value[i], sizeof(f4));
+             decode_attr_floats(src_vb, src_offset, i, f4);
+-            memcpy(dst + dst_off, f4, size);
++            switch (size) {
++            case 4:  memcpy(dst + dst_off, f4, 4);  break;
++            case 8:  memcpy(dst + dst_off, f4, 8);  break;
++            case 12: memcpy(dst + dst_off, f4, 12); break;
++            case 16: memcpy(dst + dst_off, f4, 16); break;
++            default: memcpy(dst + dst_off, f4, size); break;
++            }
+         }
+         dst_off += size;
+     }
+@@ -1231,11 +1566,14 @@ typedef struct {
+                                    * compared (or, for YUV, refreshed) */
+     uint32_t last_use;            /* g_tex_use_clock at the last bind, for LRU */
+     uint64_t content_hash;        /* source bytes (and palette) at upload */
++    uint64_t sample_hash;         /* tex_sample_hash() of the same bytes */
+     int      in_use;
+     int      normalized;          /* sampled with [0,1] UVs (non-linear formats) */
+     ID3D11Texture2D          *tex2d;
+     ID3D11ShaderResourceView *srv;
+     float    width, height;       /* real texel dimensions, for UV normalization */
++    float    dim_scale;           /* texture pixels per title texel: 0/1, or the
++                                   * render scale for a copy of a render target */
+ } TexCacheEntry;
+ 
+ static TexCacheEntry g_tex_cache[TEX_CACHE_SIZE];
+@@ -1732,6 +2070,22 @@ static uint64_t tex_hash_bytes(const uint8_t *p, size_t n, uint64_t h)
+     size_t i = 0;
+ 
+     h ^= (uint64_t)n * 0x9E3779B97F4A7C15ull;
++    /* Four independent lanes: one lane's multiply chain is the whole cost of
++     * re-checking every bound texture each frame (GV_PROF ~7% of PFIFO). The
++     * hash only has to match itself within a run. */
++    if (n >= 32) {
++        uint64_t l0 = h, l1 = h ^ 0x9E3779B97F4A7C15ull,
++                 l2 = h ^ 0xC2B2AE3D27D4EB4Full, l3 = h ^ 0x165667B19E3779F9ull;
++        for (; i + 32 <= n; i += 32) {
++            uint64_t v[4];
++            memcpy(v, p + i, 32);
++            l0 = (l0 ^ v[0]) * 0x100000001B3ull; l0 ^= l0 >> 32;
++            l1 = (l1 ^ v[1]) * 0x100000001B3ull; l1 ^= l1 >> 32;
++            l2 = (l2 ^ v[2]) * 0x100000001B3ull; l2 ^= l2 >> 32;
++            l3 = (l3 ^ v[3]) * 0x100000001B3ull; l3 ^= l3 >> 32;
++        }
++        h = ((l0 * 31 + l1) * 31 + l2) * 31 + l3;
++    }
+     for (; i + 8 <= n; i += 8) {
+         uint64_t v;
+         memcpy(&v, p + i, 8);
+@@ -1751,6 +2105,43 @@ static uint64_t tex_content_hash(const TexSource *ts)
+     return h;
+ }
+ 
++/* The per-frame check hashes a sample: 64-byte blocks spread evenly over
++ * the source, ~4 KB in all, plus the palette. A texture reloaded with other
++ * pixels changes nearly every block, so that is still seen the same frame;
++ * the full hash runs every TEX_FULL_HASH_FRAMES frames per entry (staggered
++ * by slot) to catch small rewrites. Re-hashing every bound texture in full
++ * each frame was 8-18% of the PFIFO thread in Gun Valkyrie's busiest scenes.
++ * XBOXRECOMP_TEX_FULLHASH=1 hashes everything in full every frame. */
++#define TEX_SAMPLE_FULL_BYTES (16u * 1024u)
++#define TEX_SAMPLE_BLOCKS 64u
++#define TEX_FULL_HASH_FRAMES 16u
++
++static int tex_full_hash_every_frame(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("XBOXRECOMP_TEX_FULLHASH");
++        on = e && e[0] == '1';
++    }
++    return on;
++}
++
++static uint64_t tex_sample_hash(const TexSource *ts)
++{
++    uint64_t h = 0x84222325CBF29CE4ull;
++    if (ts->src_len <= TEX_SAMPLE_FULL_BYTES) {
++        h = tex_hash_bytes(ts->src, ts->src_len, h);
++    } else {
++        size_t stride = ts->src_len / TEX_SAMPLE_BLOCKS;
++        for (unsigned b = 0; b < TEX_SAMPLE_BLOCKS; b++)
++            h = tex_hash_bytes(ts->src + (size_t)b * stride, 64, h);
++        h = tex_hash_bytes(ts->src + ts->src_len - 64, 64, h);
++    }
++    if (ts->palette)
++        h = tex_hash_bytes(ts->palette, (size_t)ts->palette_entries * 4, h);
++    return h;
++}
++
+ /* (Re)create `entry`'s texture and view from `ts`. YUV movie surfaces are
+  * DYNAMIC so tex_refresh_yuv() can rewrite them in place every frame; the rest
+  * are IMMUTABLE and are recreated when their source changes. */
+@@ -1923,7 +2314,11 @@ static TexCacheEntry *resolve_texture_stage(int stage)
+             if (ts.kind == TEXK_YUV) {
+                 tex_refresh_yuv(entry, &ts, stage);
+             } else {
+-                uint64_t h = tex_content_hash(&ts);
++                uint64_t sh = tex_sample_hash(&ts);
++                int full = tex_full_hash_every_frame() ||
++                           (g_pg.stats.frames + (uint32_t)i) % TEX_FULL_HASH_FRAMES == 0;
++                uint64_t h = full || sh != entry->sample_hash ?
++                             tex_content_hash(&ts) : entry->content_hash;
+                 if (h != entry->content_hash) {
+                     if (tex_entry_create(entry, &ts, stage) != 0) {
+                         memset(entry, 0, sizeof(*entry));
+@@ -1931,6 +2326,7 @@ static TexCacheEntry *resolve_texture_stage(int stage)
+                     }
+                     entry->content_hash = h;
+                 }
++                entry->sample_hash = sh;
+             }
+         }
+         return entry;
+@@ -1957,6 +2353,7 @@ static TexCacheEntry *resolve_texture_stage(int stage)
+     entry->last_use = ++g_tex_use_clock;
+     entry->checked_frame = g_pg.stats.frames;
+     entry->content_hash = ts.kind == TEXK_YUV ? 0 : tex_content_hash(&ts);
++    entry->sample_hash = ts.kind == TEXK_YUV ? 0 : tex_sample_hash(&ts);
+ 
+     {
+         static uint32_t uploads;
+@@ -2057,6 +2454,31 @@ static void surface_release(int idx)
+     if (g_present_surf == idx) g_present_surf = -1;
+ }
+ 
++/* A Resolution change (d3d8_RequestRenderScale): drop every surface and
++ * view, then let the device take the new scale (swap chain and its depth
++ * buffer). The next draws re-create the surfaces at the new size. Called at
++ * the first bind of a frame; the title redraws every frame, also behind its
++ * pause menu (Gun Valkyrie r232: the same draw rate paused as in play), so
++ * nothing shown is lost. */
++static void rescale_surfaces(void)
++{
++    ID3D11DeviceContext *ctx = d3d8_GetD3D11Context();
++    ID3D11ShaderResourceView *null_srv[4] = { NULL, NULL, NULL, NULL };
++    int i;
++
++    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 4, null_srv);
++    ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, NULL);
++    for (i = 0; i < SURF_MAX; i++)
++        if (g_surf[i].in_use)
++            surface_release(i);
++    for (i = 0; i < SURFVIEW_MAX; i++)
++        if (g_surfview[i].in_use)
++            surfview_release(&g_surfview[i]);
++    d3d8_ApplyRenderScale();
++    g_bound_color = g_bound_zeta = -2;
++    g_present_surf = -1;
++}
++
+ /* Create the D3D11 texture and view for `s` at s->d.width x s->d.height. */
+ static int surface_create_objects(Surface *s)
+ {
+@@ -2065,8 +2487,10 @@ static int surface_create_objects(Surface *s)
+     HRESULT hr;
+ 
+     memset(&td, 0, sizeof(td));
+-    td.Width = s->d.width;
+-    td.Height = s->d.height;
++    /* Sizes in NV2ASurfDesc stay in the title's pixels; the texture holds
++     * XBOXRECOMP_RENDER_SCALE times as many in each direction. */
++    td.Width = d3d8_ScaleDim(s->d.width);
++    td.Height = d3d8_ScaleDim(s->d.height);
+     td.MipLevels = 1;
+     td.ArraySize = 1;
+     td.SampleDesc.Count = 1;
+@@ -2157,7 +2581,8 @@ static int surface_get(uint32_t addr, int is_color, uint32_t w, uint32_t h,
+                 return -1;
+             }
+             if (old.is_color && old.tex && ctx) {
+-                D3D11_BOX box = { 0, 0, 0, old.d.width, old.d.height, 1 };
++                D3D11_BOX box = { 0, 0, 0, d3d8_ScaleDim(old.d.width),
++                                  d3d8_ScaleDim(old.d.height), 1 };
+                 ID3D11DeviceContext_CopySubresourceRegion(ctx,
+                     (ID3D11Resource *)s->tex, 0, 0, 0, 0,
+                     (ID3D11Resource *)old.tex, 0, &box);
+@@ -2231,6 +2656,14 @@ static int bind_targets(int clearing, uint32_t clear_flags)
+ 
+     if (!ctx)
+         return 0;
++    {
++        static uint32_t frame_seen = 0xFFFFFFFFu;
++        if (g_pg.stats.frames != frame_seen) {
++            frame_seen = g_pg.stats.frames;
++            if (d3d8_RenderScalePending())
++                rescale_surfaces();
++        }
++    }
+     nv2a_surf_dims(g_pg.surf_format, g_pg.surface_clip_h, g_pg.surface_clip_v, &w, &h);
+     if (w == 0 || h == 0 || w > 4096 || h > 4096)
+         return 0;
+@@ -2291,10 +2724,12 @@ static int bind_targets(int clearing, uint32_t clear_flags)
+         g_bound_zeta = zi;
+     }
+ 
++    /* The vertex program maps to the title's w x h (d3d8_vsh_set_surface
++     * below); the viewport and scissor are in texture pixels. */
+     vp.TopLeftX = 0.0f;
+     vp.TopLeftY = 0.0f;
+-    vp.Width = (float)w;
+-    vp.Height = (float)h;
++    vp.Width = (float)d3d8_ScaleDim(w);
++    vp.Height = (float)d3d8_ScaleDim(h);
+     vp.MinDepth = 0.0f;
+     vp.MaxDepth = 1.0f;
+     ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+@@ -2312,6 +2747,10 @@ static int bind_targets(int clearing, uint32_t clear_flags)
+             sr.right = (LONG)w;
+             sr.bottom = (LONG)h;
+         }
++        sr.left = sr.left > 0 ? (LONG)d3d8_ScaleDim((UINT)sr.left) : 0;
++        sr.top = sr.top > 0 ? (LONG)d3d8_ScaleDim((UINT)sr.top) : 0;
++        sr.right = sr.right > 0 ? (LONG)d3d8_ScaleDim((UINT)sr.right) : 0;
++        sr.bottom = sr.bottom > 0 ? (LONG)d3d8_ScaleDim((UINT)sr.bottom) : 0;
+         ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &sr);
+         d3d8_states_set_scissor(TRUE);
+     }
+@@ -2810,8 +3249,8 @@ static void present_surface(void)
+     box.left = 0;
+     box.top = 0;
+     box.front = 0;
+-    box.right = s->d.width < bw ? s->d.width : bw;
+-    box.bottom = s->d.height < bh ? s->d.height : bh;
++    box.right = d3d8_ScaleDim(s->d.width < bw ? s->d.width : bw);
++    box.bottom = d3d8_ScaleDim(s->d.height < bh ? s->d.height : bh);
+     box.back = 1;
+     {
+         const uint8_t *pal = nv2a_get_dac_palette();
+@@ -2983,8 +3422,8 @@ static TexCacheEntry *resolve_surface_texture(int stage)
+         v = &g_surfview[vi];
+         surfview_release(v);
+         memset(&td, 0, sizeof(td));
+-        td.Width = tw;
+-        td.Height = th;
++        td.Width = d3d8_ScaleDim(tw);
++        td.Height = d3d8_ScaleDim(th);
+         td.MipLevels = 1;
+         td.ArraySize = 1;
+         td.SampleDesc.Count = 1;
+@@ -3013,6 +3452,7 @@ static TexCacheEntry *resolve_surface_texture(int stage)
+         v->te.in_use = 1;
+         v->te.width = (float)tw;
+         v->te.height = (float)th;
++        v->te.dim_scale = d3d8_GetRenderScale();
+         v->te.normalized = !linear;
+         v->te.tex2d = v->tex;
+     }
+@@ -3025,7 +3465,15 @@ static TexCacheEntry *resolve_surface_texture(int stage)
+             if (g_dbg.dumpz && s->d.addr == g_dbg.dumpz && surftrace_on())
+                 dump_depth_view(v, s->d.addr);
+         } else {
+-            D3D11_BOX box = { x, y, 0, x + tw, y + th, 1 };
++            /* Same rounding as the view's size (d3d8_ScaleDim), kept inside
++             * the surface's texture, so a fractional scale copies exactly
++             * the view's texels. */
++            UINT sw = d3d8_ScaleDim(s->d.width), sh = d3d8_ScaleDim(s->d.height);
++            D3D11_BOX box = { d3d8_ScaleDim(x), d3d8_ScaleDim(y), 0, 0, 0, 1 };
++            box.right = box.left + d3d8_ScaleDim(tw);
++            box.bottom = box.top + d3d8_ScaleDim(th);
++            if (box.right > sw) box.right = sw;
++            if (box.bottom > sh) box.bottom = sh;
+             ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)v->tex,
+                 0, 0, 0, 0, (ID3D11Resource *)s->tex, 0, &box);
+         }
+@@ -3105,8 +3553,8 @@ static ID3D11PixelShader *psh_get(const NV2APshState *st)
+                     st->alpha_inputs[i2], st->alpha_outputs[i2]);
+         fprintf(stderr, "\n%s\n[PSHDUMP-END]\n", src);
+     }
+-    hr = D3DCompile(src, (SIZE_T)len, "nv2a_psh", NULL, NULL, "main", "ps_5_0",
+-                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
++    hr = xbox_d3d_compile_cached(src, (SIZE_T)len, "nv2a_psh", "main", "ps_5_0",
++                                 D3DCOMPILE_OPTIMIZATION_LEVEL3, &code, &errors);
+     if (FAILED(hr)) {
+         static int reported;
+         if (reported++ < 4)
+@@ -3152,6 +3600,7 @@ static int bind_pixel_stage(void)
+         return 0;
+     memset(&st, 0, sizeof(st));
+     memset(&k, 0, sizeof(k));
++    k.tex_dim_scale[0] = k.tex_dim_scale[1] = k.tex_dim_scale[2] = k.tex_dim_scale[3] = 1.0f;
+     st.combiner_control = g_pg.psh.control;
+     st.shader_stage_program = g_pg.psh.stage_program;
+     st.other_stage_input = g_pg.psh.other_stage_input;
+@@ -3200,6 +3649,8 @@ static int bind_pixel_stage(void)
+         if (te) {
+             srv[i] = te->srv;
+             samp[i] = get_stage_sampler(i);
++            if (te->dim_scale > 0.0f)
++                k.tex_dim_scale[i] = te->dim_scale;
+         }
+     }
+ 
+@@ -3349,7 +3800,7 @@ static int pgraph_profile_on(void)
+ }
+ 
+ static LONGLONG g_profile_inline_ticks, g_profile_gather_ticks;
+-static LONGLONG g_profile_array_ticks;
++static LONGLONG g_profile_array_ticks, g_profile_convert_ticks;
+ static uint32_t g_profile_inline_calls, g_profile_array_calls;
+ 
+ /* Decode the real per-vertex layout from what the title actually programmed
+@@ -3453,12 +3904,17 @@ static void submit_draw(void)
+ /* Vertex-array memory under the same "whole of RAM, zero base" DMA convention
+  * textures use (tex_guest_span). Both vertex DMA objects resolve the same way
+  * until real DMA-object lookup exists. */
++/* Copies of vertex buffers the title rewrote while these draws were queued
++ * (nv2a_core.c, nv2a_vbsnap_push). */
++extern const uint8_t *nv2a_vbsnap_lookup(uint32_t addr, size_t len);
++
+ static const uint8_t *vtx_guest_span(void *ctx, uint32_t dma_select,
+                                      uint32_t addr, size_t len)
+ {
+     (void)ctx;
+     (void)dma_select;
+-    return tex_guest_span(addr, len);
++    const uint8_t *snap = nv2a_vbsnap_lookup(addr, len);
++    return snap ? snap : tex_guest_span(addr, len);
+ }
+ 
+ /* Gather `n` array-sourced vertices into the packed inline layout and draw
+@@ -3773,6 +4229,10 @@ static void submit_vertices(const uint8_t *base, uint32_t num_verts,
+ 
+     OutputVertex *out = NULL;
+     uint8_t *vsh_verts = NULL;
++    UINT vsh_ring_offset = 0;
++    int vsh_in_ring = 0;
++    uint16_t vsh_const_mask = 0;
++    UINT vsh_const_offset = 0, vsh_const_stride = 0;
+ 
+     if (use_vsh) {
+         /* Programmable path: pack each vertex into whatever layout the
+@@ -3783,32 +4243,153 @@ static void submit_vertices(const uint8_t *base, uint32_t num_verts,
+          * bytes) computed above -- unchanged from the fixed-function path. */
+         static void *vsh_buf;
+         static size_t vsh_cap;
+-        vsh_verts = (uint8_t *)scratch_grow(&vsh_buf, &vsh_cap,
+-                                            (size_t)out_vert_count * vsh_stride);
++        /* Build the vertices in the device's ring buffer when the draw can
++         * use it as is (everything but fans), saving DrawPrimitiveUP's copy.
++         * XBOXRECOMP_VTX_RING=0 keeps the scratch buffer. */
++        /* In the ring, inputs the title left out of the stream also go
++         * once per draw rather than in every vertex (XBOXRECOMP_VTX_CONST=0
++         * keeps them per vertex): eight of the twelve fixed-function
++         * inputs are usually such constants. */
++        static int ring_ok = -1, const_ok = -1;
++        if (ring_ok < 0) {
++            const char *e = getenv("XBOXRECOMP_VTX_RING");
++            ring_ok = !(e && e[0] == '0');
++            e = getenv("XBOXRECOMP_VTX_CONST");
++            const_ok = !(e && e[0] == '0');
++        }
++        VshPackPlan plan;
++        int to_ring = ring_ok && actual_prim_type != D3DPT_TRIANGLEFAN;
++        vsh_pack_plan(vin, &plan, to_ring && const_ok);
++        if (plan.vstride == 0)
++            vsh_pack_plan(vin, &plan, 0);   /* slot 0 needs at least one input */
++        uint16_t native_mask = 0;
++        uint8_t native_fmt[16];
++        uint16_t native_off[16];
++        int native = to_ring && !is_quads &&
++                     vsh_native_layout(vin, &plan, byte_offset, stride_bytes,
++                                       &native_mask, native_fmt, native_off);
++        UINT vbytes = native ? (out_vert_count * stride_bytes + 15) & ~15u
++                             : (out_vert_count * plan.vstride + 15) & ~15u;
++        if (to_ring)
++            vsh_verts = (uint8_t *)d3d8_up_ring_map(vbytes + plan.cstride, &vsh_ring_offset);
++        vsh_in_ring = vsh_verts != NULL;
++        if (!vsh_verts) {
++            native = 0;
++            vsh_pack_plan(vin, &plan, 0);
++            vbytes = out_vert_count * plan.vstride;
++            vsh_verts = (uint8_t *)scratch_grow(&vsh_buf, &vsh_cap, vbytes);
++        }
+         if (!vsh_verts)
+             return;
+-        #define CONVERT_VSH_VERT(dst_idx, src_idx) \
+-            convert_vsh_vertex(base + (size_t)(src_idx) * stride_bytes, byte_offset, \
+-                                vin, \
+-                                vsh_verts + (size_t)(dst_idx) * vsh_stride)
+-        if (is_quads) {
+-            uint32_t out_idx = 0;
+-            for (uint32_t q = 0; q < num_quads; q++) {
+-                uint32_t qi = q * 4;
+-                CONVERT_VSH_VERT(out_idx + 0, qi + 0);
+-                CONVERT_VSH_VERT(out_idx + 1, qi + 1);
+-                CONVERT_VSH_VERT(out_idx + 2, qi + 2);
+-                CONVERT_VSH_VERT(out_idx + 3, qi + 0);
+-                CONVERT_VSH_VERT(out_idx + 4, qi + 2);
+-                CONVERT_VSH_VERT(out_idx + 5, qi + 3);
+-                out_idx += 6;
++        vsh_stride = native ? stride_bytes : plan.vstride;
++        vsh_const_mask = plan.const_mask;
++        vsh_const_offset = vsh_ring_offset + vbytes;
++        vsh_const_stride = plan.cstride;
++        if (plan.const_mask)
++            vsh_write_constants(&plan, vsh_verts + vbytes);
++        if (native) {
++            memcpy(vsh_verts, base, (size_t)out_vert_count * stride_bytes);
++            d3d8_vsh_set_native_layout(native_mask, native_fmt, native_off);
++            g_pg.stats.native_draws++;
++            static int check = -1;
++            static unsigned checked, bad;
++            if (check < 0) {
++                const char *e = getenv("XBOXRECOMP_VTX_CHECK");
++                check = e && e[0] == '1';
++            }
++            if (check) {
++                /* What the input assembler reads from each native input,
++                 * against the converter's float4 for the same slot. */
++                for (uint32_t i = 0; i < out_vert_count; i++) {
++                    const uint8_t *vb = base + (size_t)i * stride_bytes;
++                    for (int s2 = 0; s2 < 16; s2++) {
++                        if (!((native_mask >> s2) & 1))
++                            continue;
++                        float ref[4] = {0, 0, 0, 1}, ia[4] = {0, 0, 0, 1};
++                        memcpy(ref, g_pg.inline_value[s2], sizeof(ref));
++                        decode_attr_floats(vb, byte_offset, s2, ref);
++                        const uint8_t *p8 = vb + native_off[s2];
++                        switch (native_fmt[s2]) {
++                        case DXGI_FORMAT_R32_FLOAT: memcpy(ia, p8, 4); break;
++                        case DXGI_FORMAT_R32G32_FLOAT: memcpy(ia, p8, 8); break;
++                        case DXGI_FORMAT_R32G32B32_FLOAT: memcpy(ia, p8, 12); break;
++                        case DXGI_FORMAT_R32G32B32A32_FLOAT: memcpy(ia, p8, 16); break;
++                        case DXGI_FORMAT_R8_UNORM: ia[0] = p8[0] / 255.0f; break;
++                        case DXGI_FORMAT_R8G8_UNORM: ia[0] = p8[0] / 255.0f; ia[1] = p8[1] / 255.0f; break;
++                        case DXGI_FORMAT_R8G8B8A8_UNORM:
++                            for (int c = 0; c < 4; c++) ia[c] = p8[c] / 255.0f;
++                            break;
++                        case DXGI_FORMAT_B8G8R8A8_UNORM:
++                            ia[0] = p8[2] / 255.0f; ia[1] = p8[1] / 255.0f;
++                            ia[2] = p8[0] / 255.0f; ia[3] = p8[3] / 255.0f;
++                            break;
++                        }
++                        int same = 1;
++                        for (int c = 0; c < 4; c++)
++                            if (!(fabsf(ia[c] - ref[c]) <= 1e-6f * (1.0f + fabsf(ref[c]))) &&
++                                !(ia[c] != ia[c] && ref[c] != ref[c]))
++                                same = 0;
++                        if (!same && bad++ < 20)
++                            fprintf(stderr, "[VTXCHECK] native mismatch draw %u vertex %u slot %d "
++                                    "fmt %u: ia (%g %g %g %g) converter (%g %g %g %g)\n",
++                                    g_pg.stats.draw_calls, i, s2, native_fmt[s2],
++                                    ia[0], ia[1], ia[2], ia[3], ref[0], ref[1], ref[2], ref[3]);
++                    }
++                }
++                if (++checked % 20000 == 0)
++                    fprintf(stderr, "[VTXCHECK] %u native draws checked, %u mismatched slots\n",
++                            checked, bad);
+             }
+         } else {
+-            for (uint32_t i = 0; i < num_verts; i++) {
+-                CONVERT_VSH_VERT(i, i);
++        VshConvertJob job = { base, stride_bytes, byte_offset, &plan,
++                              vsh_verts, vsh_stride, is_quads };
++        {
++            LARGE_INTEGER c0, c1;
++            int prof = pgraph_profile_on();
++            if (prof) QueryPerformanceCounter(&c0);
++            convert_vsh_draw(&job, out_vert_count);
++            if (prof) {
++                QueryPerformanceCounter(&c1);
++                g_profile_convert_ticks += c1.QuadPart - c0.QuadPart;
++            }
++        }
++        {
++            /* XBOXRECOMP_VTX_CHECK=1: compare every vertex with the
++             * per-vertex converter and report the first mismatches. */
++            static int check = -1;
++            static unsigned checked, bad;
++            if (check < 0) {
++                const char *e = getenv("XBOXRECOMP_VTX_CHECK");
++                check = e && e[0] == '1';
++            }
++            if (check) {
++                /* Rebuild each vertex in the all-per-vertex layout from the
++                 * vertex and the constant block, then compare. */
++                uint8_t ref[NV2A_VS_MAX_INPUTS * 16], got[NV2A_VS_MAX_INPUTS * 16];
++                VshPackPlan full;
++                vsh_pack_plan(vin, &full, 0);
++                for (uint32_t i = 0; i < out_vert_count; i++) {
++                    convert_vsh_vertex(base + (size_t)vsh_src_index(&job, i) * stride_bytes,
++                                       byte_offset, &full, ref);
++                    for (int k = 0; k < plan.n; k++) {
++                        const uint8_t *src = (plan.const_mask & (1u << plan.slot[k]))
++                            ? vsh_verts + vbytes + plan.off[k]
++                            : vsh_verts + (size_t)i * vsh_stride + plan.off[k];
++                        memcpy(got + full.off[k], src, plan.size[k]);
++                    }
++                    if (memcmp(ref, got, full.vstride) != 0 &&
++                        bad++ < 20)
++                        fprintf(stderr, "[VTXCHECK] mismatch draw %u vertex %u/%u inputs=0x%04X\n",
++                                g_pg.stats.draw_calls, i, out_vert_count, vin);
++                }
++                if (++checked % 20000 == 0)
++                    fprintf(stderr, "[VTXCHECK] %u draws checked, %u mismatched vertices\n",
++                            checked, bad);
+             }
+         }
+-        #undef CONVERT_VSH_VERT
++        }
++        if (vsh_in_ring)
++            d3d8_up_ring_unmap();
+     } else {
+         /* Fixed-function 2D fallback (unchanged from before this task --
+          * pre-transformed XYZRHW position, packed diffuse, one texcoord). */
+@@ -4257,8 +4838,15 @@ static void submit_vertices(const uint8_t *base, uint32_t num_verts,
+ 
+     /* Draw */
+     if (use_vsh) {
+-        dev->lpVtbl->DrawPrimitiveUP(dev, (D3DPRIMITIVETYPE)actual_prim_type,
+-                                      prim_count, vsh_verts, vsh_stride);
++        if (vsh_in_ring) {
++            d3d8_draw_up_ring((D3DPRIMITIVETYPE)actual_prim_type, prim_count,
++                              vsh_ring_offset, vsh_stride, vsh_const_mask,
++                              vsh_const_offset, vsh_const_stride);
++            d3d8_vsh_set_native_layout(0, NULL, NULL);
++        }
++        else
++            dev->lpVtbl->DrawPrimitiveUP(dev, (D3DPRIMITIVETYPE)actual_prim_type,
++                                          prim_count, vsh_verts, vsh_stride);
+         g_pg.stats.vsh_draws++;
+     } else {
+         dev->lpVtbl->DrawPrimitiveUP(dev, (D3DPRIMITIVETYPE)actual_prim_type,
+@@ -5043,14 +5631,35 @@ void pgraph_d3d11_flush(void)
+         if (now - last_report >= 5000) {
+             fprintf(stderr, "[PGRAPH PROFILE] flushes=%u flush_ms=%.1f "
+                     "copy_ms=%.1f inline=%u/%.1fms "
+-                    "array=%u gather=%.1fms draw=%.1fms\n", flush_count,
++                    "array=%u gather=%.1fms draw=%.1fms (vertex convert %.1fms)\n", flush_count,
+                     (double)flush_ticks * 1000.0 / frequency.QuadPart,
+                     (double)copy_ticks * 1000.0 / frequency.QuadPart,
+                     g_profile_inline_calls,
+                     (double)g_profile_inline_ticks * 1000.0 / frequency.QuadPart,
+                     g_profile_array_calls,
+                     (double)g_profile_gather_ticks * 1000.0 / frequency.QuadPart,
+-                    (double)g_profile_array_ticks * 1000.0 / frequency.QuadPart);
++                    (double)g_profile_array_ticks * 1000.0 / frequency.QuadPart,
++                    (double)g_profile_convert_ticks * 1000.0 / frequency.QuadPart);
++            g_profile_convert_ticks = 0;
++            {
++                static uint32_t last_native, last_vsh;
++                fprintf(stderr, "[PGRAPH PROFILE] draws in the title's own vertex format: "
++                        "%u of %u\n", g_pg.stats.native_draws - last_native,
++                        g_pg.stats.vsh_draws - last_vsh);
++                last_native = g_pg.stats.native_draws;
++                last_vsh = g_pg.stats.vsh_draws;
++            }
++            fprintf(stderr, "[PGRAPH PROFILE] slot-vertices: color %ld, cmp %ld, odd size %ld, "
++                    "const %ld, float %ld, decoded %ld (by format:",
++                    (long)g_cvt_slow_color, (long)g_cvt_slow_cmp, (long)g_cvt_slow_size,
++                    (long)g_cvt_const, (long)g_cvt_float, (long)g_cvt_decode);
++            for (int f = 0; f < 16; f++)
++                if (g_cvt_decode_fmt[f])
++                    fprintf(stderr, " %d:%ld", f, (long)g_cvt_decode_fmt[f]);
++            fprintf(stderr, ")\n");
++            g_cvt_slow_color = g_cvt_slow_cmp = g_cvt_slow_size = 0;
++            g_cvt_const = g_cvt_float = g_cvt_decode = 0;
++            memset((void *)g_cvt_decode_fmt, 0, sizeof(g_cvt_decode_fmt));
+             flush_ticks = copy_ticks = 0;
+             flush_count = 0;
+             g_profile_inline_ticks = 0;
+diff --git a/src/nv2a/nv2a_pgraph_d3d11.h b/src/nv2a/nv2a_pgraph_d3d11.h
+index e9dace5..9ecb57c 100644
+--- a/src/nv2a/nv2a_pgraph_d3d11.h
++++ b/src/nv2a/nv2a_pgraph_d3d11.h
+@@ -60,6 +60,7 @@ typedef struct {
+     uint32_t methods_handled;
+     uint32_t methods_ignored;
+     uint32_t clears;
++    uint32_t native_draws;   /* vsh_draws whose vertices went to the GPU as is */
+     uint32_t vsh_draws;      /* draw_calls that went through the programmable
+                               * NV2A vertex shader path (d3d8_vsh) rather
+                               * than the fixed-function 2D fallback */
+diff --git a/src/nv2a/nv2a_vtxarray.c b/src/nv2a/nv2a_vtxarray.c
+index ad79f99..fc8b940 100644
+--- a/src/nv2a/nv2a_vtxarray.c
++++ b/src/nv2a/nv2a_vtxarray.c
+@@ -164,10 +164,21 @@ int nv2a_vtx_gather(const NV2AVtxAttr attrs[NV2A_VTX_ATTRS],
+         if (!src)
+             return -1;
+ 
+-        for (uint32_t i = 0; i < n; i++) {
+-            const uint8_t *p = a->stride ? src + (size_t)elements[i] * a->stride : src;
+-            memcpy(dst + (size_t)i * dst_stride + dst_offset[slot], p, bytes);
++        /* Fixed-size copies for the common attribute sizes compile inline; a
++         * variable-size memcpy is a CRT call per element per attribute. */
++#define GATHER(sz) \
++        for (uint32_t i = 0; i < n; i++) { \
++            const uint8_t *p = a->stride ? src + (size_t)elements[i] * a->stride : src; \
++            memcpy(dst + (size_t)i * dst_stride + dst_offset[slot], p, sz); \
+         }
++        switch (bytes) {
++        case 4:  GATHER(4);  break;
++        case 8:  GATHER(8);  break;
++        case 12: GATHER(12); break;
++        case 16: GATHER(16); break;
++        default: GATHER(bytes); break;
++        }
++#undef GATHER
+     }
+     return 0;
+ }
+diff --git a/src/d3d/d3d8_device.c b/src/d3d/d3d8_device.c
+index 5b8c85c..ab407cf 100644
+--- a/src/d3d/d3d8_device.c
++++ b/src/d3d/d3d8_device.c
+@@ -105,8 +105,13 @@ static void up_ring_shutdown(void);
+ /* ================================================================
+  * Public frame pump (called from recompiled game code)
+  * ================================================================ */
++extern void nv2a_flip_wait_vblank(void);
++
+ void d3d8_PresentFrame(void)
+ {
++    /* FLIP_STALL holds the pusher until the vblank flip (nv2a_core.c). */
++    nv2a_flip_wait_vblank();
++
+     /* Pump Windows messages */
+     MSG msg;
+     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+@@ -203,6 +208,82 @@ ID3D11DeviceContext *d3d8_GetD3D11Context(void) { return g_device_state.d3d11_co
+ IDXGISwapChain      *d3d8_GetSwapChain(void) { return g_device_state.swap_chain; }
+ ID3D11RenderTargetView *d3d8_GetDefaultRTV(void) { return g_device_state.default_rtv; }
+ HWND                 d3d8_GetHWND(void) { return g_device_state.hwnd; }
++/* XBOXRECOMP_RENDER_SCALE=N (1-6, fractional allowed: 1.5 = 720 lines from
++ * a 480-line title, 2.25 = 1080, 4.5 = 2160): draw every render target and
++ * the swap chain at N times the title's resolution. The device keeps
++ * reporting the title's own size (d3d8_GetBackbufferWidth); only D3D11
++ * objects and the rectangles handed to D3D11 are scaled
++ * (nv2a_pgraph_d3d11.c), each size through d3d8_ScaleDim so the same title
++ * size always gives the same texture size. */
++static float g_render_scale;
++
++float d3d8_GetRenderScale(void)
++{
++    if (!(g_render_scale > 0.0f)) {
++        const char *e = getenv("XBOXRECOMP_RENDER_SCALE");
++        double n = e ? strtod(e, NULL) : 1.0;
++        g_render_scale = !(n >= 1.0) ? 1.0f : n > 6.0 ? 6.0f : (float)n;
++        if (g_render_scale > 1.0f)
++            fprintf(stderr, "D3D8: render scale %gx\n", g_render_scale);
++    }
++    return g_render_scale;
++}
++
++UINT d3d8_ScaleDim(UINT title_px)
++{
++    return (UINT)((float)title_px * d3d8_GetRenderScale() + 0.5f);
++}
++
++/* A live change (Gun Valkyrie: Mods > Enhancements > Resolution). Any thread
++ * asks; the GPU thread applies it at the first surface bind of a frame
++ * (nv2a_pgraph_d3d11.c rescale_surfaces), when the last frame is on screen
++ * and nothing of the next is drawn: it drops every surface, then calls
++ * d3d8_ApplyRenderScale for the swap chain and its depth buffer. */
++static volatile LONG g_scale_request;   /* new scale x 1000; 0 = none */
++static HRESULT d3d11_create_render_targets(D3D8DeviceState *state);
++
++void d3d8_RequestRenderScale(float scale)
++{
++    LONG m = (LONG)(scale * 1000.0f + 0.5f);
++    InterlockedExchange(&g_scale_request, m < 1000 ? 1000 : m > 6000 ? 6000 : m);
++}
++
++int d3d8_RenderScalePending(void)
++{
++    return g_scale_request != 0;
++}
++
++void d3d8_ApplyRenderScale(void)
++{
++    D3D8DeviceState *st = &g_device_state;
++    LONG m = InterlockedExchange(&g_scale_request, 0);
++    float old = d3d8_GetRenderScale(), scale = (float)m / 1000.0f;
++    HRESULT hr;
++
++    if (!m || !st->swap_chain || scale == old)
++        return;
++    ID3D11DeviceContext_OMSetRenderTargets(st->d3d11_context, 0, NULL, NULL);
++    if (st->default_dsv) { ID3D11DepthStencilView_Release(st->default_dsv); st->default_dsv = NULL; }
++    if (st->default_depth) { ID3D11Texture2D_Release(st->default_depth); st->default_depth = NULL; }
++    if (st->default_rtv) { ID3D11RenderTargetView_Release(st->default_rtv); st->default_rtv = NULL; }
++    ID3D11DeviceContext_Flush(st->d3d11_context);
++    g_render_scale = scale;
++    hr = IDXGISwapChain_ResizeBuffers(st->swap_chain, 0, d3d8_ScaleDim(st->width),
++                                      d3d8_ScaleDim(st->height), DXGI_FORMAT_UNKNOWN, 0);
++    if (FAILED(hr)) {
++        fprintf(stderr, "D3D8: render scale %gx: ResizeBuffers failed (0x%08lX), staying at %gx\n",
++                scale, (unsigned long)hr, old);
++        g_render_scale = old;
++        IDXGISwapChain_ResizeBuffers(st->swap_chain, 0, d3d8_ScaleDim(st->width),
++                                     d3d8_ScaleDim(st->height), DXGI_FORMAT_UNKNOWN, 0);
++    }
++    hr = d3d11_create_render_targets(st);
++    fprintf(stderr, "D3D8: render scale now %gx (%ux%u)%s\n", g_render_scale,
++            d3d8_ScaleDim(st->width), d3d8_ScaleDim(st->height),
++            FAILED(hr) ? " -- back buffer views FAILED" : "");
++    fflush(stderr);
++}
++
+ UINT                 d3d8_GetBackbufferWidth(void) { return g_device_state.width; }
+ UINT                 d3d8_GetBackbufferHeight(void) { return g_device_state.height; }
+ const DWORD         *d3d8_GetRenderStates(void) { return g_device_state.render_states; }
+@@ -246,8 +327,8 @@ static HRESULT d3d11_create_device_and_swap_chain(
+ 
+     memset(&scd, 0, sizeof(scd));
+     scd.BufferCount = pp->BackBufferCount ? pp->BackBufferCount : 1;
+-    scd.BufferDesc.Width = pp->BackBufferWidth ? pp->BackBufferWidth : 640;
+-    scd.BufferDesc.Height = pp->BackBufferHeight ? pp->BackBufferHeight : 480;
++    scd.BufferDesc.Width = d3d8_ScaleDim(pp->BackBufferWidth ? pp->BackBufferWidth : 640);
++    scd.BufferDesc.Height = d3d8_ScaleDim(pp->BackBufferHeight ? pp->BackBufferHeight : 480);
+     scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+     scd.BufferDesc.RefreshRate.Numerator = 60;
+     scd.BufferDesc.RefreshRate.Denominator = 1;
+@@ -292,8 +373,8 @@ static HRESULT d3d11_create_device_and_swap_chain(
+     }
+ 
+     state->hwnd = pp->hDeviceWindow;
+-    state->width = scd.BufferDesc.Width;
+-    state->height = scd.BufferDesc.Height;
++    state->width = pp->BackBufferWidth ? pp->BackBufferWidth : 640;
++    state->height = pp->BackBufferHeight ? pp->BackBufferHeight : 480;
+ 
+     return S_OK;
+ }
+@@ -318,8 +399,8 @@ static HRESULT d3d11_create_render_targets(D3D8DeviceState *state)
+ 
+     /* Create depth stencil */
+     memset(&depth_desc, 0, sizeof(depth_desc));
+-    depth_desc.Width = state->width;
+-    depth_desc.Height = state->height;
++    depth_desc.Width = d3d8_ScaleDim(state->width);
++    depth_desc.Height = d3d8_ScaleDim(state->height);
+     depth_desc.MipLevels = 1;
+     depth_desc.ArraySize = 1;
+     depth_desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+@@ -835,6 +916,81 @@ static UINT up_ring_upload(const void *data, UINT size)
+     return offset;
+ }
+ 
++/* Let the PGRAPH translator build a draw's vertices in the ring buffer
++ * itself instead of in a scratch buffer that DrawPrimitiveUP then copies:
++ * map `size` bytes, fill them, unmap, and draw them with
++ * d3d8_draw_up_ring(). The copy was a tenth of the GPU thread's time with
++ * Gun Valkyrie's 192-byte fixed-function vertices. Not for fans and quad
++ * lists, which DrawPrimitiveUP still has to rearrange. */
++void *d3d8_up_ring_map(UINT size, UINT *offset)
++{
++    D3D11_MAPPED_SUBRESOURCE mapped;
++    D3D11_MAP map_type;
++
++    if (!g_device_state.d3d11_context) return NULL;
++    if (!g_up_ring_buffer && FAILED(up_ring_init())) return NULL;
++    if (size > UP_RING_BUFFER_SIZE) return NULL;
++    if (g_up_ring_offset + size > UP_RING_BUFFER_SIZE) {
++        g_up_ring_offset = 0;
++        map_type = D3D11_MAP_WRITE_DISCARD;
++    } else {
++        map_type = D3D11_MAP_WRITE_NO_OVERWRITE;
++    }
++    if (FAILED(ID3D11DeviceContext_Map(g_device_state.d3d11_context,
++            (ID3D11Resource *)g_up_ring_buffer, 0, map_type, 0, &mapped)))
++        return NULL;
++    *offset = g_up_ring_offset;
++    g_up_ring_offset = (g_up_ring_offset + size + 15) & ~15;
++    return (BYTE *)mapped.pData + *offset;
++}
++
++void d3d8_up_ring_unmap(void)
++{
++    ID3D11DeviceContext_Unmap(g_device_state.d3d11_context,
++        (ID3D11Resource *)g_up_ring_buffer, 0);
++}
++
++/* const_mask names the shader inputs held once at const_offset (packed in
++ * input order, const_stride bytes) instead of in every vertex; see
++ * d3d8_vsh_set_const_inputs(). */
++extern void d3d8_vsh_set_const_inputs(uint16_t mask);
++
++HRESULT d3d8_draw_up_ring(D3DPRIMITIVETYPE PrimitiveType, UINT PrimitiveCount,
++                          UINT offset, UINT stride, uint16_t const_mask,
++                          UINT const_offset, UINT const_stride)
++{
++    D3D11_PRIMITIVE_TOPOLOGY topology;
++    UINT vertex_count;
++
++    if (PrimitiveType == D3DPT_TRIANGLEFAN || PrimitiveType == D3DPT_QUADLIST)
++        return E_INVALIDARG;
++    g_d3d_draw_count++;
++    topology = map_primitive_type(PrimitiveType, PrimitiveCount, &vertex_count);
++    if (vertex_count == 0) return E_INVALIDARG;
++
++    ID3D11DeviceContext_IASetVertexBuffers(g_device_state.d3d11_context,
++        0, 1, &g_up_ring_buffer, &stride, &offset);
++    if (const_mask)
++        ID3D11DeviceContext_IASetVertexBuffers(g_device_state.d3d11_context,
++            1, 1, &g_up_ring_buffer, &const_stride, &const_offset);
++    d3d8_vsh_set_const_inputs(const_mask);
++    if (!d3d8_vsh_prepare_draw(g_device_state.vertex_shader))
++        d3d8_shaders_prepare_draw(g_device_state.vertex_shader);
++    d3d8_combiners_prepare_draw();
++    d3d8_states_apply();
++    ID3D11DeviceContext_IASetPrimitiveTopology(g_device_state.d3d11_context, topology);
++    ID3D11DeviceContext_Draw(g_device_state.d3d11_context, vertex_count, 0);
++    d3d8_vsh_set_const_inputs(0);
++
++    if (g_cur_vb) {
++        D3D8VertexBuffer *vb = (D3D8VertexBuffer *)g_cur_vb;
++        UINT restore_offset = 0;
++        ID3D11DeviceContext_IASetVertexBuffers(g_device_state.d3d11_context,
++            0, 1, &vb->d3d11_buffer, &g_cur_vb_stride, &restore_offset);
++    }
++    return S_OK;
++}
++
+ static HRESULT __stdcall dev_DrawPrimitive(IDirect3DDevice8 *self, D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, UINT PrimitiveCount)
+ {
+     (void)self;
+@@ -1341,8 +1497,8 @@ static HRESULT __stdcall d3d8_CreateDevice(IDirect3D8 *self, UINT Adapter, DWORD
+         D3D11_VIEWPORT vp;
+         vp.TopLeftX = 0.0f;
+         vp.TopLeftY = 0.0f;
+-        vp.Width    = (FLOAT)g_device_state.width;
+-        vp.Height   = (FLOAT)g_device_state.height;
++        vp.Width    = (FLOAT)d3d8_ScaleDim(g_device_state.width);
++        vp.Height   = (FLOAT)d3d8_ScaleDim(g_device_state.height);
+         vp.MinDepth = 0.0f;
+         vp.MaxDepth = 1.0f;
+         ID3D11DeviceContext_RSSetViewports(g_device_state.d3d11_context, 1, &vp);
+diff --git a/src/d3d/d3d8_vsh.c b/src/d3d/d3d8_vsh.c
+index be9de6d..1550c89 100644
+--- a/src/d3d/d3d8_vsh.c
++++ b/src/d3d/d3d8_vsh.c
+@@ -139,14 +139,18 @@ typedef struct {
+     int                 in_use;
+     ID3D11VertexShader *vs;
+     ID3DBlob           *vs_blob;      /* Bytecode for input layout creation */
+-    ID3D11InputLayout  *layouts[16];  /* Cached layouts per input mask subset */
+-    uint16_t            layout_masks[16];
++    ID3D11InputLayout  *layouts[32];  /* Cached layouts per input mask subset */
++    uint64_t            layout_masks[32]; /* inputs | constant inputs << 16 |
++                                           * native layout hash << 32 */
+     int                 layout_count;
++    int                 layout_next;  /* round-robin victim once full */
+     uint16_t            inputs_read;  /* Which v registers are read */
++    uint32_t            last_use;     /* g_vsh_use_clock at the last hit, for eviction */
+     int                 uses_rel;     /* Reads c[a0+n] -> needs g_vsh_rel_srv */
+ } VshCacheEntry;
+ 
+ static VshCacheEntry g_vsh_cache[NV2A_VS_CACHE_SIZE];
++static uint32_t g_vsh_use_clock;
+ 
+ /* ================================================================
+  * Hash Function (FNV-1a)
+@@ -1271,12 +1275,49 @@ UINT d3d8_vsh_input_format_size(DXGI_FORMAT fmt)
+     }
+ }
+ 
++/* Inputs the next draw supplies once instead of per vertex: they are packed
++ * the same way in vertex buffer slot 1 as per-instance data, which a
++ * non-instanced draw reads at element 0 for every vertex. Set by the PGRAPH
++ * translator around its ring-buffer draws (d3d8_draw_up_ring()) and zero
++ * otherwise. */
++static uint16_t g_vsh_const_inputs;
++
++void d3d8_vsh_set_const_inputs(uint16_t mask)
++{
++    g_vsh_const_inputs = mask;
++}
++
++/* Per-vertex inputs the next draw supplies in the title's own packed format
++ * (the PGRAPH translator copies its vertices to the ring as they are):
++ * a DXGI format and byte offset per input, read by the input assembler.
++ * Mask 0 = the shader's default float layout. */
++static uint16_t g_vsh_native_mask;
++static uint8_t  g_vsh_native_fmt[NV2A_VS_MAX_INPUTS];
++static uint16_t g_vsh_native_off[NV2A_VS_MAX_INPUTS];
++static uint32_t g_vsh_native_hash;
++
++void d3d8_vsh_set_native_layout(uint16_t mask, const uint8_t *fmt, const uint16_t *off)
++{
++    g_vsh_native_mask = mask;
++    g_vsh_native_hash = 0;
++    if (!mask)
++        return;
++    uint32_t h = 0x811c9dc5u ^ mask;
++    for (int i = 0; i < NV2A_VS_MAX_INPUTS; i++) {
++        g_vsh_native_fmt[i] = (mask >> i) & 1 ? fmt[i] : 0;
++        g_vsh_native_off[i] = (mask >> i) & 1 ? off[i] : 0;
++        h = (h ^ g_vsh_native_fmt[i]) * 0x01000193u;
++        h = (h ^ g_vsh_native_off[i]) * 0x01000193u;
++    }
++    g_vsh_native_hash = h ? h : 1;
++}
++
+ static ID3D11InputLayout *create_vsh_input_layout(
+-    uint16_t inputs_read, ID3DBlob *vs_blob)
++    uint16_t inputs_read, uint16_t const_inputs, ID3DBlob *vs_blob)
+ {
+     D3D11_INPUT_ELEMENT_DESC elems[NV2A_VS_MAX_INPUTS];
+     UINT elem_count = 0;
+-    UINT offset = 0;
++    UINT offset[2] = {0, 0};
+     ID3D11InputLayout *layout = NULL;
+     HRESULT hr;
+     int i;
+@@ -1286,17 +1327,22 @@ static ID3D11InputLayout *create_vsh_input_layout(
+             continue;
+ 
+         DXGI_FORMAT fmt = d3d8_vsh_default_input_format(i);
++        UINT slot = (const_inputs >> i) & 1;
++        int native = !slot && ((g_vsh_native_mask >> i) & 1);
+ 
++        if (native)
++            fmt = (DXGI_FORMAT)g_vsh_native_fmt[i];
+         elems[elem_count].SemanticName      = "ATTR";
+         elems[elem_count].SemanticIndex      = (UINT)i;
+         elems[elem_count].Format             = fmt;
+-        elems[elem_count].InputSlot          = 0;
+-        elems[elem_count].AlignedByteOffset  = offset;
+-        elems[elem_count].InputSlotClass     = D3D11_INPUT_PER_VERTEX_DATA;
+-        elems[elem_count].InstanceDataStepRate = 0;
++        elems[elem_count].InputSlot          = slot;
++        elems[elem_count].AlignedByteOffset  = native ? g_vsh_native_off[i] : offset[slot];
++        elems[elem_count].InputSlotClass     = slot ? D3D11_INPUT_PER_INSTANCE_DATA
++                                                    : D3D11_INPUT_PER_VERTEX_DATA;
++        elems[elem_count].InstanceDataStepRate = slot;
+         elem_count++;
+ 
+-        offset += d3d8_vsh_input_format_size(fmt);
++        offset[slot] += d3d8_vsh_input_format_size(fmt);
+     }
+ 
+     if (elem_count == 0) return NULL;
+@@ -1328,8 +1374,10 @@ static VshCacheEntry *cache_lookup(uint32_t hash)
+         int probe = (idx + i) % NV2A_VS_CACHE_SIZE;
+         if (!g_vsh_cache[probe].in_use)
+             return NULL;
+-        if (g_vsh_cache[probe].hash == hash)
++        if (g_vsh_cache[probe].hash == hash) {
++            g_vsh_cache[probe].last_use = ++g_vsh_use_clock;
+             return &g_vsh_cache[probe];
++        }
+     }
+     return NULL;
+ }
+@@ -1345,14 +1393,22 @@ static VshCacheEntry *cache_insert(uint32_t hash)
+         if (!g_vsh_cache[probe].in_use) {
+             g_vsh_cache[probe].hash   = hash;
+             g_vsh_cache[probe].in_use = 1;
++            g_vsh_cache[probe].last_use = ++g_vsh_use_clock;
+             return &g_vsh_cache[probe];
+         }
+     }
+ 
+-    /* Cache full: evict the first probed entry */
++    /* Cache full: evict the least recently used of the first 16 probed
++     * entries. Evicting the home slot made two shaders that share one
++     * evict each other on every switch. */
+     {
+         VshCacheEntry *evict = &g_vsh_cache[idx];
+         int j;
++        for (j = 1; j < 16; j++) {
++            VshCacheEntry *c = &g_vsh_cache[(idx + j) % NV2A_VS_CACHE_SIZE];
++            if (c->last_use < evict->last_use)
++                evict = c;
++        }
+ 
+         if (evict->vs)
+             ID3D11VertexShader_Release(evict->vs);
+@@ -1365,6 +1421,7 @@ static VshCacheEntry *cache_insert(uint32_t hash)
+         memset(evict, 0, sizeof(*evict));
+         evict->hash   = hash;
+         evict->in_use = 1;
++        evict->last_use = ++g_vsh_use_clock;
+         return evict;
+     }
+ }
+@@ -1374,6 +1431,101 @@ static VshCacheEntry *cache_insert(uint32_t hash)
+  * translated programs and the fixed-function generator). num_insns is only
+  * for the log line; 0 means fixed function.
+  */
++/* D3DCompile with a disk cache of the bytecode. A title's shaders are
++ * generated from its NV2A programs and combiner state, so the same few
++ * hundred come back every run, and each first compile stalls the GPU
++ * thread for tens of milliseconds just as new enemies or effects appear.
++ * Keyed by a 64-bit hash of target, entry, flags and source. Directory:
++ * XBOXRECOMP_SHADER_CACHE, else %LOCALAPPDATA%\xboxrecomp-shaders (inside
++ * the Wine prefix), else .\xboxrecomp-shaders; XBOXRECOMP_SHADER_CACHE=0
++ * turns it off. */
++static uint64_t shader_key(const char *src, size_t len, const char *entry,
++                           const char *target, UINT flags)
++{
++    uint64_t h = 0xCBF29CE484222325ull;
++    const char *parts[2] = { entry, target };
++    for (int k = 0; k < 2; k++)
++        for (const char *c = parts[k]; *c; c++)
++            h = (h ^ (uint8_t)*c) * 0x100000001B3ull;
++    h = (h ^ flags) * 0x100000001B3ull;
++    for (size_t i = 0; i < len; i++)
++        h = (h ^ (uint8_t)src[i]) * 0x100000001B3ull;
++    return h;
++}
++
++static const char *shader_cache_dir(void)
++{
++    static char dir[MAX_PATH];
++    static int state = -1;   /* -1 unknown, 0 off, 1 on */
++    if (state < 0) {
++        char env[MAX_PATH] = "";
++        DWORD n = GetEnvironmentVariableA("XBOXRECOMP_SHADER_CACHE", env, sizeof(env));
++        state = 1;
++        if (n && n < sizeof(env)) {
++            if (strcmp(env, "0") == 0) state = 0;
++            else snprintf(dir, sizeof(dir), "%s", env);
++        } else if ((n = GetEnvironmentVariableA("LOCALAPPDATA", env, sizeof(env))) &&
++                   n < sizeof(env)) {
++            snprintf(dir, sizeof(dir), "%s\\xboxrecomp-shaders", env);
++        } else {
++            snprintf(dir, sizeof(dir), "xboxrecomp-shaders");
++        }
++        if (state)
++            CreateDirectoryA(dir, NULL);
++        fprintf(stderr, "D3D8: shader cache %s%s\n", state ? "in " : "off",
++                state ? dir : "");
++    }
++    return state ? dir : NULL;
++}
++
++HRESULT xbox_d3d_compile_cached(const char *src, SIZE_T len, const char *name,
++                                const char *entry, const char *target, UINT flags,
++                                ID3DBlob **code, ID3DBlob **errors)
++{
++    static LONG hits, misses;
++    const char *dir = shader_cache_dir();
++    char path[MAX_PATH];
++    *code = NULL;
++    if (errors) *errors = NULL;
++    if (dir) {
++        uint64_t key = shader_key(src, len, entry, target, flags);
++        snprintf(path, sizeof(path), "%s\\%016llx.dxbc", dir, (unsigned long long)key);
++        HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
++        if (f != INVALID_HANDLE_VALUE) {
++            DWORD size = GetFileSize(f, NULL), got = 0;
++            ID3DBlob *blob = NULL;
++            if (size && size != INVALID_FILE_SIZE && size < (16u << 20) &&
++                SUCCEEDED(D3DCreateBlob(size, &blob)) &&
++                ReadFile(f, ID3D10Blob_GetBufferPointer(blob), size, &got, NULL) && got == size &&
++                size >= 4 && memcmp(ID3D10Blob_GetBufferPointer(blob), "DXBC", 4) == 0) {
++                CloseHandle(f);
++                *code = blob;
++                if (InterlockedIncrement(&hits) % 100 == 1)
++                    fprintf(stderr, "D3D8: shader cache hits %ld, misses %ld\n", hits, misses);
++                return S_OK;
++            }
++            if (blob) ID3D10Blob_Release(blob);
++            CloseHandle(f);
++        }
++    }
++    HRESULT hr = D3DCompile(src, len, name, NULL, NULL, entry, target, flags, 0, code, errors);
++    InterlockedIncrement(&misses);
++    if (SUCCEEDED(hr) && dir && *code) {
++        char tmp[MAX_PATH];
++        snprintf(tmp, sizeof(tmp), "%s.%lu.tmp", path, GetCurrentThreadId());
++        HANDLE f = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
++        if (f != INVALID_HANDLE_VALUE) {
++            DWORD put = 0, size = (DWORD)ID3D10Blob_GetBufferSize(*code);
++            BOOL ok = WriteFile(f, ID3D10Blob_GetBufferPointer(*code), size, &put, NULL) &&
++                      put == size;
++            CloseHandle(f);
++            if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING))
++                DeleteFileA(tmp);
++        }
++    }
++    return hr;
++}
++
+ static VshCacheEntry *compile_from_hlsl(const char *hlsl, int hlsl_len,
+                                         uint32_t hash, uint16_t inputs_read,
+                                         int num_insns)
+@@ -1383,10 +1535,8 @@ static VshCacheEntry *compile_from_hlsl(const char *hlsl, int hlsl_len,
+     VshCacheEntry *entry;
+ 
+     /* Compile HLSL to bytecode */
+-    hr = D3DCompile(hlsl, (SIZE_T)hlsl_len, "nv2a_vsh",
+-                    NULL, NULL, "main", "vs_5_0",
+-                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+-                    &code, &errors);
++    hr = xbox_d3d_compile_cached(hlsl, (SIZE_T)hlsl_len, "nv2a_vsh", "main", "vs_5_0",
++                                 D3DCOMPILE_OPTIMIZATION_LEVEL3, &code, &errors);
+     if (FAILED(hr)) {
+         fprintf(stderr, "D3D8 VSH: Compile failed: %s\n",
+                 errors ? (char *)ID3D10Blob_GetBufferPointer(errors) : "unknown");
+@@ -1421,6 +1571,7 @@ static VshCacheEntry *compile_from_hlsl(const char *hlsl, int hlsl_len,
+     entry->inputs_read = inputs_read;
+     entry->uses_rel    = strstr(hlsl, "cRel.Load(") != NULL;
+     entry->layout_count = 0;
++    entry->layout_next = 0;
+ 
+     fprintf(stderr, "D3D8 VSH: Compiled shader (hash 0x%08X, %d insns, inputs 0x%04X)\n",
+             hash, num_insns, inputs_read);
+@@ -1479,22 +1630,30 @@ static VshCacheEntry *compile_shader(const DWORD *microcode, int num_insns,
+ static ID3D11InputLayout *get_cached_layout(VshCacheEntry *entry)
+ {
+     uint16_t mask = entry->inputs_read;
++    uint16_t cmask = g_vsh_const_inputs & mask;
++    uint64_t key = mask | (uint64_t)cmask << 16 |
++                   (g_vsh_native_mask ? (uint64_t)g_vsh_native_hash << 32 : 0);
+     int i;
+ 
+     /* Check if we already created a layout for this mask */
+     for (i = 0; i < entry->layout_count; i++) {
+-        if (entry->layout_masks[i] == mask)
++        if (entry->layout_masks[i] == key)
+             return entry->layouts[i];
+     }
+ 
+-    /* Create new layout */
+-    if (entry->layout_count >= 16)
+-        return entry->layouts[0]; /* Fallback to first */
+-
+-    ID3D11InputLayout *layout = create_vsh_input_layout(mask, entry->vs_blob);
+-    entry->layouts[entry->layout_count]      = layout;
+-    entry->layout_masks[entry->layout_count] = mask;
+-    entry->layout_count++;
++    /* Create new layout. Once full, replace the oldest: any other layout
++     * would read the vertex buffers with the wrong strides. */
++    ID3D11InputLayout *layout = create_vsh_input_layout(mask, cmask, entry->vs_blob);
++    if (entry->layout_count < 32) {
++        i = entry->layout_count++;
++    } else {
++        i = entry->layout_next;
++        entry->layout_next = (entry->layout_next + 1) % 32;
++        if (entry->layouts[i])
++            ID3D11InputLayout_Release(entry->layouts[i]);
++    }
++    entry->layouts[i]      = layout;
++    entry->layout_masks[i] = key;
+ 
+     return layout;
+ }
+diff --git a/src/d3d/d3d8_vsh.h b/src/d3d/d3d8_vsh.h
+index e08ffcd..2b1b117 100644
+--- a/src/d3d/d3d8_vsh.h
++++ b/src/d3d/d3d8_vsh.h
+@@ -74,7 +74,10 @@ extern "C" {
+ #define NV2A_VS_MAX_SLOTS           128
+ 
+ /** Shader cache size (hashed microcode -> compiled shader). */
+-#define NV2A_VS_CACHE_SIZE          256
++/* Gun Valkyrie's attract cycle alone compiles ~280 programs; with 256 slots
++ * two hot shaders sharing a home slot evicted each other and were each
++ * recompiled 121 times (frames of 100-280 ms). */
++#define NV2A_VS_CACHE_SIZE          4096
+ 
+ /**
+  * Fixed hardware constant-file slots for the viewport scale/offset, NOT
+diff --git a/src/d3d/d3d8_internal.h b/src/d3d/d3d8_internal.h
+index 9d91b9b..4796b7f 100644
+--- a/src/d3d/d3d8_internal.h
++++ b/src/d3d/d3d8_internal.h
+@@ -34,6 +34,11 @@ IDXGISwapChain      *d3d8_GetSwapChain(void);
+ ID3D11RenderTargetView *d3d8_GetDefaultRTV(void);
+ HWND                 d3d8_GetHWND(void);
+ UINT                 d3d8_GetBackbufferWidth(void);
++float                d3d8_GetRenderScale(void);   /* XBOXRECOMP_RENDER_SCALE (1-6, may be fractional) */
++UINT                 d3d8_ScaleDim(UINT title_px); /* title pixels -> D3D11 pixels, rounded */
++void                 d3d8_RequestRenderScale(float scale); /* any thread; applied between frames */
++int                  d3d8_RenderScalePending(void);
++void                 d3d8_ApplyRenderScale(void);  /* GPU thread, surfaces already dropped */
+ UINT                 d3d8_GetBackbufferHeight(void);
+ 
+ /* Current render state array accessor */
+diff --git a/src/nv2a/nv2a_psh.c b/src/nv2a/nv2a_psh.c
+index 19d897d..0851e52 100644
+--- a/src/nv2a/nv2a_psh.c
++++ b/src/nv2a/nv2a_psh.c
+@@ -599,6 +599,7 @@ static const char k_preamble[] =
+     "    float  depthScale;\n"
+     "    float  depthOffset;\n"
+     "    float  depthFactor;\n"
++    "    float4 texDimScale;\n"
+     "};\n"
+     /* The same order as d3d8_vsh.c's VS_OUT: D3D11 links stages by
+      * position, so every field up to the last one read must be present. */
+@@ -706,8 +707,10 @@ int nv2a_psh_generate(const NV2APshState *s, char *buf, size_t cap)
+     sb_printf(&vars, "float4 fragColor = float4(0.0, 0.0, 0.0, 0.0);\n");
+     for (i = 0; i < 4; i++) {
+         if (s->rect_tex[i])
+-            sb_printf(&vars, "float2 texSize%d; texSamp%d.GetDimensions(texSize%d.x, texSize%d.y);\n",
+-                      i, i, i, i);
++            /* In title texels: a render-target copy is render-scale times
++             * larger than the coordinates the title addresses it with. */
++            sb_printf(&vars, "float2 texSize%d; texSamp%d.GetDimensions(texSize%d.x, texSize%d.y); "
++                      "texSize%d /= texDimScale[%d];\n", i, i, i, i, i, i);
+     }
+ 
+     for (i = 0; i < 4; i++)
+diff --git a/src/nv2a/nv2a_psh.h b/src/nv2a/nv2a_psh.h
+index dd38158..26bfcb7 100644
+--- a/src/nv2a/nv2a_psh.h
++++ b/src/nv2a/nv2a_psh.h
+@@ -60,6 +60,8 @@ typedef struct {
+     float depth_scale;     /* 1 / depth range top, for w-buffered depth */
+     float depth_offset;    /* SET_POLYGON_OFFSET_BIAS, depth units */
+     float depth_factor;    /* SET_POLYGON_OFFSET_SCALE_FACTOR */
++    float tex_dim_scale[4];/* texture pixels per title texel per stage (1, or
++                            * the render scale for a copy of a render target) */
+ } NV2APshConstants;
+ 
+ /* NV097 texture colour codes that address texels by pitch (xemu's

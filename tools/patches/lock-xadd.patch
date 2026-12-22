@@ -1,0 +1,215 @@
+diff --git i/templates/runtime/recomp_types.h w/templates/runtime/recomp_types.h
+index 60cd642..f2d20f8 100644
+--- i/templates/runtime/recomp_types.h
++++ w/templates/runtime/recomp_types.h
+@@ -274,6 +274,21 @@ void recomp_trace_esp(const char *name, const char *tag);
+ #define MEM8(addr)   (*(volatile uint8_t  *)XBOX_PTR(addr))
+ #define MEM16(addr)  (*(volatile uint16_t *)XBOX_PTR(addr))
+ #define MEM32(addr)  (*(volatile uint32_t *)XBOX_PTR(addr))
++
++/* LOCK XADD must preserve atomicity and return the pre-addition value. */
++#if defined(_MSC_VER)
++#include <intrin.h>
++#endif
++static inline uint32_t RECOMP_LOCK_XADD32(uint32_t address, uint32_t addend)
++{
++    volatile uint32_t *destination = (volatile uint32_t *)XBOX_PTR(address);
++#if defined(_MSC_VER)
++    return (uint32_t)_InterlockedExchangeAdd((volatile long *)destination,
++                                            (long)addend);
++#else
++    return __atomic_fetch_add(destination, addend, __ATOMIC_SEQ_CST);
++#endif
++}
+ /* 64-bit: MMX movq/qword-operand instructions (movq mm, [addr]; pand mm,
+  * qword ptr [addr]; ...). _mem_accessor() in the lifter maps mem_size 8
+  * here -- before that mapping existed it silently fell back to MEM32,
+diff --git i/tools/recomp/lifter.py w/tools/recomp/lifter.py
+index 17818d8..f6eafcd 100644
+--- i/tools/recomp/lifter.py
++++ w/tools/recomp/lifter.py
+@@ -263,13 +263,13 @@ _EFLAGS_SETTERS = frozenset({
+     "bt", "bts", "btr", "btc",  # Bit test sets CF
+     "cmpxchg",           # Compare-and-exchange sets ZF
+     "xadd",              # Exchange-and-add sets flags
++    "lock xadd",         # Atomic exchange-add has the same arithmetic flags
+ })
+ 
+ # Instructions with undefined/unpredictable flags (clear tracking)
+ _FLAGS_UNDEFINED = frozenset({
+     "mul", "div", "idiv",  # Flags partially undefined
+     "rdtsc", "cpuid",      # Special instructions
+-    "lock xadd",           # Lock prefix - complex flag behavior
+ })
+ 
+ # Instructions that do NOT modify EFLAGS (preserve flag tracking)
+@@ -660,11 +660,14 @@ def _make_condition(jcc, flag_setter, flag_ops):
+         return None
+ 
+     # ── xadd: exchange and add, flags from addition ──
+-    if flag_setter == "xadd":
++    if flag_setter in ("xadd", "lock xadd"):
++        # Locked exchange-add snapshots its sum before another thread can
++        # change memory, or its source register can alter the effective address.
++        result = "_fa" if flag_setter == "lock xadd" else lhs
+         if jcc in ("je", "jz"):
+-            return f"({lhs} == 0)", desc
++            return f"({result} == 0)", desc
+         if jcc in ("jne", "jnz"):
+-            return f"({lhs} != 0)", desc
++            return f"({result} != 0)", desc
+         return None
+ 
+     # ── repe cmpsb / repne scasb: string comparison ──
+@@ -914,6 +917,8 @@ class Lifter:
+             return self._lift_cmpxchg(insn, ops)
+         if m == "xadd":
+             return self._lift_xadd(insn, ops)
++        if m == "lock xadd":
++            return self._lift_lock_xadd(insn, ops)
+ 
+         # ── Stack ──
+         if m == "push":
+@@ -1292,6 +1297,22 @@ class Lifter:
+             "  " + _fmt_operand_write(ops[0], "(uint32_t)(_xa_d + _xa_s)") + " } /* xadd */",
+         ]
+ 
++    def _lift_lock_xadd(self, insn, ops):
++        """Atomic 32-bit memory exchange-add, with flags from the stored sum."""
++        if (len(ops) != 2 or ops[0].type != "mem"
++                or (_operand_width(ops[0]) or 4) != 4):
++            return [f"/* TODO: lock xadd {insn.op_str} (requires 32-bit memory destination) */"]
++        address = _fmt_mem(ops[0])
++        source = _fmt_operand_read(ops[1])
++        return [
++            f"{{ uint32_t _xa_address = (uint32_t)({address});",
++            f"  uint32_t _xa_source = {source};",
++            "  uint32_t _xa_old = RECOMP_LOCK_XADD32(_xa_address, _xa_source);",
++            "  _fa = (uint32_t)(_xa_old + _xa_source); _fb = 0;",
++            "  _fas = (int32_t)_fa; _fbs = 0;",
++            "  " + _fmt_operand_write(ops[1], "_xa_old") + " } /* lock xadd */",
++        ]
++
+     # ── Stack ──
+ 
+     def _lift_push(self, insn, ops):
+diff --git i/tools/recomp/translator.py w/tools/recomp/translator.py
+index 13d5203..873a8b4 100644
+--- i/tools/recomp/translator.py
++++ w/tools/recomp/translator.py
+@@ -716,11 +716,11 @@ class FunctionTranslator:
+         # comparison into _fa and the predicate reads it back. A function whose
+         # only flag setter is a cmpxchg -- sub_001D46C1 in Breakdown, the APU
+         # interrupt drain routine -- otherwise never declares _fa at all and
+-        # fails to compile. xadd is deliberately NOT here: its predicate tests
+-        # the destination, which legitimately holds the sum afterwards.
++        # fails to compile. Plain xadd tests its destination; locked xadd
++        # snapshots the sum before concurrent memory or address-register changes.
+         # Logical ops also snapshot their result when a later branch consumes
+         # ZF/SF/PF after MOV or LEA has reused the destination register.
+-        if (any(insn.mnemonic in ("cmp", "test", "cmpxchg") for insn in instructions)
++        if (any(insn.mnemonic in ("cmp", "test", "cmpxchg", "lock xadd") for insn in instructions)
+                 or (has_conditionals and any(
+                     insn.mnemonic in ("and", "or", "xor") for insn in instructions))):
+             lines.append("    uint32_t _fa = 0, _fb = 0;")
+diff --git 1/tools/recomp/test_lifter_lock_xadd.py 2/tools/recomp/test_lifter_lock_xadd.py
+new file mode 100644
+index 0000000..d751793
+--- /dev/null
++++ 2/tools/recomp/test_lifter_lock_xadd.py
+@@ -0,0 +1,95 @@
++"""Execute lifted LOCK XADD bytes against the runtime memory helpers.
++
++Gun Valkyrie's object Release used a skipped locked exchange/add and an
++unassigned flag fallback, causing destruction on every reference release.
++"""
++import pathlib
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++from . import config
++from .translator import FunctionTranslator
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++BASE = 0x10000
++CELL = 0x100
++
++
++def _translate(code):
++    config._install(
++        [config.Section(".text", BASE, len(code), 0, len(code), True)],
++        entry_point=BASE, kernel_thunk_addr=BASE, origin="lock-xadd-test")
++    db = {BASE: {"start": f"0x{BASE:08X}", "end": BASE + len(code),
++                 "_addr": BASE, "size": len(code)}}
++    return FunctionTranslator(code, db).translate_function(BASE, db[BASE])
++
++
++def _run(code, cases):
++    cc = shutil.which("cc")
++    if not cc:
++        raise unittest.SkipTest("C compiler required")
++    source = (
++        '#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n'
++        '#include <stdio.h>\n'
++        'RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;\n'
++        'RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;\n'
++        'ptrdiff_t g_xbox_mem_offset;\n'
++        'static uint32_t memory[1024];\n'
++        + _translate(code) +
++        '\nint main(void) {\n'
++        ' unsigned initial, a, c, d;\n'
++        ' g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)memory;\n'
++        ' while (scanf("%u %u %u %u", &initial, &a, &c, &d) == 4) {\n'
++        '  memset(memory, 0, sizeof(memory));\n'
++        '  MEM32(0x100) = initial;\n'
++        '  g_eax = a; g_ecx = c; g_edx = d; g_edi = 0; g_esp = 0x800;\n'
++        '  sub_00010000();\n'
++        '  printf("%u %u %u %u\\n", MEM32(0x100), g_eax, g_edx, g_edi);\n'
++        ' }\n return 0;\n}\n')
++    with tempfile.TemporaryDirectory() as tmp:
++        src = pathlib.Path(tmp) / "lock_xadd.c"
++        exe = pathlib.Path(tmp) / "lock_xadd"
++        src.write_text(source)
++        compile_result = subprocess.run(
++            [cc, "-std=c11", "-O2", "-I",
++             str(ROOT / "templates" / "runtime"), str(src), "-o", str(exe)],
++            capture_output=True, text=True)
++        if compile_result.returncode:
++            raise AssertionError(compile_result.stderr)
++        result = subprocess.run(
++            [str(exe)], check=True, capture_output=True, text=True,
++            input="".join(" ".join(map(str, case)) + "\n" for case in cases))
++    return [tuple(map(int, line.split())) for line in result.stdout.splitlines()]
++
++
++class LockXaddTest(unittest.TestCase):
++    def test_release_destroys_only_when_refcount_reaches_zero(self):
++        # or edx,-1; lock xadd [eax],edx; jne ret; mov edi,1; ret
++        code = bytes.fromhex("83CAFF F00FC110 7505 BF01000000 C3")
++        results = _run(code, [(2, CELL, 0, 0), (1, CELL, 0, 0)])
++        self.assertEqual(results, [(1, CELL, 2, 0), (0, CELL, 1, 1)])
++
++    def test_addref_increments_memory_and_returns_old_count(self):
++        # mov eax,1; lock xadd [ecx],eax; ret
++        code = bytes.fromhex("B801000000 F00FC101 C3")
++        results = _run(code, [(1, 0, CELL, 0), (7, 0, CELL, 0)])
++        self.assertEqual(results, [(2, 1, 0, 0), (8, 7, 0, 0)])
++
++    def test_source_register_can_also_supply_effective_address(self):
++        # lock xadd [eax],eax; ret -- writeback must use original eax.
++        code = bytes.fromhex("F00FC100 C3")
++        results = _run(code, [(7, CELL, 0, 0)])
++        self.assertEqual(results, [(7 + CELL, 7, 0, 0)])
++
++    def test_zero_flag_is_snapshot_even_if_memory_changes_before_branch(self):
++        # lock xadd [eax],edx; mov [eax],99; jne ret; mov edi,1; ret
++        code = bytes.fromhex("F00FC110 C70063000000 7505 BF01000000 C3")
++        results = _run(code, [(1, CELL, 0, 0xFFFFFFFF),
++                              (2, CELL, 0, 0xFFFFFFFF)])
++        self.assertEqual(results, [(99, CELL, 1, 1), (99, CELL, 2, 0)])
++
++
++if __name__ == "__main__":
++    unittest.main()
