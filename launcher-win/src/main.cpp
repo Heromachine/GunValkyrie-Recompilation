@@ -26,6 +26,19 @@
 //                                        game\ (the game folder) and saves\
 //   (GV_TOOLS and GV_DATA override the first two, for testing)
 //
+// RecompLauncher (recomplauncher.json, at the top of the release) starts this
+// program with a command line; run by hand, none of it applies:
+//   --data <dir>    everything the game keeps goes under <dir> (settings.ini,
+//                   logs\, game\, saves\): RecompLauncher's {data}. The game
+//                   and saved games folders chosen in Options are not used.
+//   --prepare --game=<disc image>
+//                   no window: build the game from the disc, printing
+//                   "progress <0-1> <text>" lines. Exit 0 when it is built.
+//                   A wrong file prints "wrong-input game <why>". Without
+//                   --game it rebuilds from the files the last build kept.
+//   --play          press Play as soon as the menu is up (full screen when
+//                   RecompLauncher is in Big Picture mode).
+//
 // Nothing here is derived from the game; the player's disc is the only input.
 
 #include <windows.h>
@@ -56,7 +69,7 @@
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
-static const char *kVersion = "0.1.0";
+static const char *kVersion = "0.1.1";
 static const int kGameApi = 1;   // must match GV_GAME_API in src/main.c
 // Shown on the splash and in About when not empty.
 static const char *kKnownIssue = "";
@@ -162,6 +175,39 @@ static Paths g_paths;
 static std::wstring g_isoPath;
 static FILE *g_log;
 
+// The command line RecompLauncher passes (see the top of this file).
+struct Cli {
+    std::wstring data, game;
+    bool prepare = false, play = false;
+};
+static Cli g_cli;
+
+static void ParseCli()
+{
+    int argc = 0;
+    wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return;
+    for (int i = 1; i < argc; i++) {
+        std::wstring a = argv[i];
+        // "--name value" or "--name=value"
+        auto value = [&](const wchar_t *name, std::wstring &out) {
+            size_t n = wcslen(name);
+            if (a.compare(0, n, name) != 0) return false;
+            if (a.size() == n) {
+                if (i + 1 < argc) out = argv[++i];
+                return true;
+            }
+            if (a[n] == L'=') { out = a.substr(n + 1); return true; }
+            return false;
+        };
+        if (a == L"--prepare") g_cli.prepare = true;
+        else if (a == L"--play") g_cli.play = true;
+        else if (value(L"--data", g_cli.data)) {}
+        else if (value(L"--game", g_cli.game)) {}
+    }
+    LocalFree(argv);
+}
+
 static void Log(const char *fmt, ...)
 {
     if (!g_log) return;
@@ -187,7 +233,7 @@ static void InitPaths()
     std::wstring tools = Env(L"GV_TOOLS");
     g_paths.tools = tools.empty() ? Join(app, L"tools") : FullPath(tools);
 
-    std::wstring data = Env(L"GV_DATA");
+    std::wstring data = g_cli.data.empty() ? Env(L"GV_DATA") : g_cli.data;
     if (data.empty()) data = Join(Env(L"LOCALAPPDATA"), L"GunValkyrieRecomp");
     g_paths.data = FullPath(data);
     g_paths.logs = Join(g_paths.data, L"logs");
@@ -235,6 +281,10 @@ static void LoadSettings()
     g_gameDir = kv[L"game"];
     g_saveDir = kv[L"saves"];
     g_fullscreen = kv[L"fullscreen"] == L"1";
+    // Under RecompLauncher everything lives in its data folder, which it moves,
+    // backs up and uninstalls with the game.
+    if (!g_cli.data.empty()) { g_gameDir.clear(); g_saveDir.clear(); }
+    if (g_cli.play && Env(L"RECOMPLAUNCHER_MODE") == L"bigpicture") g_fullscreen = true;
 }
 
 static void SaveSettings()
@@ -401,6 +451,16 @@ static void SaveMods(const GvMods &before)
 static void ApplyOptions()
 {
     _wputenv_s(L"XBOXRECOMP_SAVE_DIR", SaveDir().c_str());
+    // Under RecompLauncher the runtime's shader cache goes in the data folder
+    // too (it would be %LOCALAPPDATA%\xboxrecomp-shaders, shared by every
+    // recompiled title and left behind by an uninstall).
+    if (!g_cli.data.empty()) {
+        std::wstring cache = Join(g_paths.data, L"cache");
+        CreateDirectoryW(cache.c_str(), nullptr);
+        std::wstring shaders = Join(cache, L"shaders");
+        CreateDirectoryW(shaders.c_str(), nullptr);
+        _wputenv_s(L"XBOXRECOMP_SHADER_CACHE", shaders.c_str());
+    }
     Log("options: game folder %s, saves %s", Utf8(GameDir()).c_str(), Utf8(SaveDir()).c_str());
 }
 
@@ -552,7 +612,8 @@ public:
     bool done = false, failed = false;
     std::wstring logPath;
 
-    void Start()
+    // reuse: no disc image, build again from the game files the last build kept.
+    void Start(bool reuse = false)
     {
         SYSTEMTIME t;
         GetLocalTime(&t);
@@ -570,9 +631,9 @@ public:
         if (!CreatePipe(&rd, &wr, &sa, 0)) { Fail("Could not start the build (pipe)."); return; }
         SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
 
-        std::wstring cmd = L"\"" + g_paths.python + L"\" -u \"" + g_paths.script + L"\" --iso \"" +
-                           g_isoPath + L"\" --work \"" + GameDir() + L"\" --bundle \"" +
-                           g_paths.tools + L"\"";
+        std::wstring cmd = L"\"" + g_paths.python + L"\" -u \"" + g_paths.script + L"\" " +
+                           (reuse ? std::wstring(L"--reuse") : L"--iso \"" + g_isoPath + L"\"") +
+                           L" --work \"" + GameDir() + L"\" --bundle \"" + g_paths.tools + L"\"";
         STARTUPINFOW si = {};
         si.cb = sizeof si;
         si.dwFlags = STARTF_USESTDHANDLES;
@@ -1906,6 +1967,111 @@ static DWORD WINAPI GameThread(LPVOID hwnd)
     return 0;
 }
 
+// ── RecompLauncher's setup step: --prepare ──────────────────────
+
+// One line on standard output, which RecompLauncher reads as UTF-8 (also in the log).
+static void Out(const char *fmt, ...)
+{
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf - 2, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n > (int)sizeof buf - 3) n = (int)sizeof buf - 3;
+    Log("prepare: %.*s", n, buf);
+    buf[n++] = '\n';
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD w;
+    if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, buf, (DWORD)n, &w, nullptr);
+}
+
+// How far along the whole build is, from the stage it is in. The weights are
+// rough (the compile is most of the time); the numbers only drive a bar.
+static float OverallProgress(const std::string &stage, float inStage, bool done)
+{
+    if (done) return 1.f;
+    static const struct { const char *name; float from, to; } k[] = {
+        { "extract", 0.00f, 0.08f }, { "stage", 0.08f, 0.12f },
+        { "lift", 0.12f, 0.40f },    { "compile", 0.40f, 1.00f },
+    };
+    for (auto &s : k)
+        if (stage == s.name) return s.from + (s.to - s.from) * std::min(1.f, std::max(0.f, inStage));
+    return 0.f;
+}
+
+// Builds the game without a window. 0: built (or already built); 1: could not
+// build, with the reason on the last lines; 2: the disc image is not right.
+static int RunPrepare()
+{
+    Out("progress 0 Starting");
+    if (BuildIsReady()) {
+        Out("progress 1 Already built");
+        return 0;
+    }
+    bool reuse = false;
+    if (g_cli.game.empty()) {
+        // No disc image given: RecompLauncher leaves it out when it rebuilds
+        // for a new release and the player's copy is gone.
+        if (!FileExists(Join(GameDir(), L"game_files\\default.xbe"))) {
+            Out("The game cannot be built without your disc image: choose it again.");
+            return 1;
+        }
+        reuse = true;
+    } else {
+        g_isoPath = FullPath(g_cli.game);
+        std::string bad = ValidateIso(g_isoPath);
+        if (!bad.empty()) {
+            Out("wrong-input game %s Choose your Gun Valkyrie (USA) .iso.", bad.c_str());
+            return 2;
+        }
+    }
+    std::string folder = PrepareFolder(GameDir());
+    if (!folder.empty()) {
+        Out("%s", folder.c_str());
+        return 1;
+    }
+    if (FreeBytes(GameDir()) < kBuildBytes) {
+        Out("There is not enough free space to build the game: it needs about 2 GB free on this drive.");
+        return 1;
+    }
+    ApplyOptions();
+
+    Build build;
+    build.Start(reuse);
+    std::string lastText;
+    float lastShown = -1.f;
+    for (;;) {
+        Sleep(250);
+        std::string stage, text, detail;
+        std::vector<std::string> errors;
+        float p;
+        bool done, failed;
+        std::wstring logPath;
+        {
+            std::lock_guard<std::mutex> g(build.lock);
+            stage = build.stage; text = build.stageText; detail = build.detail;
+            p = build.progress; done = build.done; failed = build.failed;
+            errors = build.errors; logPath = build.logPath;
+        }
+        if (failed) {
+            for (auto &e : errors) Out("%s", e.c_str());
+            Out("The build did not finish. Log: %s", Utf8(logPath).c_str());
+            return 1;
+        }
+        if (done) {
+            Out("progress 1 Ready to play");
+            return 0;
+        }
+        float overall = OverallProgress(stage, p, done);
+        if (text != lastText || overall - lastShown >= 0.01f) {
+            Out("progress %.3f %s", overall, text.c_str());
+            lastText = text;
+            lastShown = overall;
+        }
+    }
+}
+
 static void Restart()
 {
     // The fresh process prepares the game before it touches Direct3D (see the
@@ -1934,6 +2100,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
                                                     "SetProcessDpiAwarenessContext"))
         set((HANDLE)-4 /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */);
 
+    ParseCli();
     InitPaths();
     g_log = _wfopen(Join(g_paths.logs, L"launcher.log").c_str(), L"ab");
     Log("Gun Valkyrie launcher %s; tools %s; data %s", kVersion, Utf8(g_paths.tools).c_str(),
@@ -1946,6 +2113,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     // and no finished build for it in the game folder: build.
     PruneLogs(L"game", 10);
     PruneLogs(L"build", 10);
+    if (g_cli.prepare) {
+        int rc = RunPrepare();
+        Log("launcher exiting (prepare: exit %d)", rc);
+        ExitProcess(rc);
+    }
     bool haveIso = !g_isoPath.empty() && ValidateIso(g_isoPath).empty();
     if (BuildIsReady()) {
         if (PrepareGame()) Log("game prepared; log %s", Utf8(g_gameLog).c_str());
@@ -2026,7 +2198,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 
     if (g_screen == Screen::Build) StartBuild();
     // Testing aid: GV_AUTOPLAY=1 presses Play as soon as the splash is up.
-    if (g_screen == Screen::Splash && g_gameRun && Env(L"GV_AUTOPLAY") == L"1")
+    // --play (RecompLauncher) does the same.
+    if (g_screen == Screen::Splash && g_gameRun && (g_cli.play || Env(L"GV_AUTOPLAY") == L"1"))
         g_playRequested = true;
 
     MSG msg;

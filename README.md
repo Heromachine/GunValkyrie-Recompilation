@@ -1,6 +1,8 @@
 # Gun Valkyrie Recompilation
 
-**Version 0.1.0**: an early, incomplete release, for Windows only.
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
+**Version 0.1.1**: an early, incomplete release, for Windows only.
 
 A launcher that turns **your own copy** of the original Xbox game *Gun Valkyrie* (Smilebit / Sega,
 2002) into a native Windows build. It uses a fork of
@@ -50,6 +52,14 @@ disc image and builds the game from that image on your own computer.
 
 The folder [launcher-win/README.txt](launcher-win/README.txt) (also inside the zip as
 `README.txt`) lists every setting, the controls and where your files are kept.
+
+## RecompLauncher
+
+The release works with [RecompLauncher](https://recomplauncher.com): `recomplauncher.json` is at the
+top of the zip. Easy Setup asks for your disc image, builds the game and starts it, and the Mods
+settings show on the game's page. Everything the game keeps goes in RecompLauncher's data folder
+for it. This is untested on Linux, through Proton and on the Steam Deck: the launcher and the
+build tools are Windows programs.
 
 ## Mods
 

@@ -3,6 +3,8 @@
 #
 #   <OUT>/GunValkyrie.exe            the launcher (build.sh)
 #   <OUT>/README.txt
+#   <OUT>/recomplauncher.json        for RecompLauncher (the committed file at the
+#                                    repository root), next to the program
 #   <OUT>/tools/VERSION
 #   <OUT>/tools/python/              embeddable Python + capstone, cmake, ninja
 #   <OUT>/tools/zig/                 zig (the C compiler)
@@ -54,6 +56,10 @@ mkdir -p "$T/python/Lib/site-packages" "$T/toolkit" "$T/upstream-disasm" "$T/pro
 
 cp "$HERE/out/GunValkyrie.exe" "$STAGE/"
 cp "$HERE/README.txt" "$STAGE/README.txt"
+# RecompLauncher reads this file from the release, never from the repository.
+# The committed one ships, and it has to be valid JSON.
+git $GITSAFE -C "$PROJECT" show HEAD:recomplauncher.json > "$STAGE/recomplauncher.json"
+python3 -I -c "import json,sys;json.load(open(sys.argv[1], encoding='utf-8'))" "$STAGE/recomplauncher.json"
 printf '%s\n' "$VERSION" > "$T/VERSION"
 
 # Python. Its ._pth file fixes sys.path (the embeddable distribution ignores
@@ -130,7 +136,7 @@ open(sys.argv[2], 'w').write(json.dumps(out, indent=2) + '\n')" "$MANIFEST" "$T/
 sed -i 's/$/\r/' "$STAGE/README.txt"
 
 mkdir -p "$OUT"
-rm -rf "$OUT/tools" "$OUT/GunValkyrie.exe" "$OUT/README.txt"
+rm -rf "$OUT/tools" "$OUT/GunValkyrie.exe" "$OUT/README.txt" "$OUT/recomplauncher.json"
 cp -r "$STAGE"/. "$OUT"/
 rm -f "$OUT/dev-files" "$OUT/rel-files"
 echo "release $VERSION assembled in $OUT ($(du -sh "$OUT" | cut -f1))"

@@ -34,6 +34,8 @@ Output for the launcher's build screen, one line each:
 Usage:
   build_from_iso.py --iso IMAGE --work DIR --bundle DIR [--force] [--target dll|exe]
   build_from_iso.py --game-dir DIR ...   (already-extracted files instead of an image)
+  build_from_iso.py --reuse ...          (the files the last build kept in <work>/game_files,
+                                          no image: RecompLauncher's "keeps_copy" rebuild)
 The bundle directory holds: toolkit/ (the patched xboxrecomp fork: tools,
 src, include, CMakeLists.txt), upstream-disasm/ (the pinned upstream
 disassembler), project/ (this repository's sources), dsp56300/ (Matt
@@ -138,6 +140,18 @@ def stage_game_dir(args, work):
     os.symlink(os.path.abspath(args.game_dir), game)
     with open(xbe, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()[:16]
+
+
+def stage_reuse(work):
+    """Rebuild from the game files a previous build left in <work>/game_files,
+    without the disc image (an update of the launcher builds again)."""
+    game = os.path.join(work, "game_files")
+    stamp = (read_stamp(work, "extract.json") or {}).get("image")
+    if not stamp or not os.path.exists(os.path.join(game, "default.xbe")):
+        say("ERROR", "the game files kept from the last build are gone: the disc image is needed again")
+        raise SystemExit(1)
+    say("STAGE", "extract", "Using the game files kept from the last build")
+    return stamp
 
 
 def stage_extract(args, work):
@@ -310,10 +324,10 @@ def stage_compile(args, work, project, toolchain, output):
 def write_ready(args, work, version, output):
     """What the Windows launcher checks before it loads the game: this exact
     image path (as it passed it) and this bundle version."""
-    if not args.iso:
+    if not args.iso and not args.reuse:
         return
     with open(os.path.join(work, "ready.txt"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(f"iso={args.iso}\nversion={version}\noutput={output}\n")
+        f.write(f"iso={args.iso or ''}\nversion={version}\noutput={output}\n")
 
 
 def main():
@@ -321,6 +335,7 @@ def main():
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--iso")
     src.add_argument("--game-dir")
+    src.add_argument("--reuse", action="store_true")
     ap.add_argument("--work", required=True)
     ap.add_argument("--bundle", required=True)
     ap.add_argument("--force", action="store_true")
@@ -332,7 +347,8 @@ def main():
     with open(os.path.join(args.bundle, "VERSION")) as f:
         version = f.read().strip()
 
-    image = stage_game_dir(args, work) if args.game_dir else stage_extract(args, work)
+    image = (stage_game_dir(args, work) if args.game_dir
+             else stage_reuse(work) if args.reuse else stage_extract(args, work))
     want = {"image": image, "bundle": version, "target": args.target}
     built = read_stamp(work, "build.json")
     output = os.path.join(work, "build", "gun_valkyrie_game.dll" if args.target == "dll"
